@@ -1,0 +1,139 @@
+"""Pure daily-drawdown, cooldown, and UTC rollover risk rules.
+
+Semantics:
+- Kill-switch trips once when total_equity <= day_anchor_equity - $10. It latches and
+  never auto-clears; reset-killswitch or a new process is required to clear it.
+- 00:00 UTC rollover re-anchors day_anchor_equity to current total equity only if the
+  latch is not set. A latched kill-switch survives rollover.
+- Four consecutive net-losing settlements trigger a 15-minute cooldown anchored at the
+  4th settlement's close timestamp and reset the streak to zero.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, datetime
+
+from turbo_edge.domain import RiskState
+
+DAILY_LOSS_LIMIT_USDC = 10_000_000
+KILL_FLOOR_USDC = 30_000_000
+LOSS_STREAK_LIMIT = 4
+COOLDOWN_MS = 900_000
+RISK_KILLSWITCH = "daily_drawdown"
+
+
+def utc_day(ts_ms: int) -> str:
+    return datetime.fromtimestamp(ts_ms / 1000, tz=UTC).strftime("%Y-%m-%d")
+
+
+def new_risk_state(ts_ms: int, anchor_equity_usdc: int) -> RiskState:
+    return RiskState(
+        day_utc=utc_day(ts_ms),
+        day_anchor_equity_usdc=anchor_equity_usdc,
+        updated_ts=ts_ms,
+    )
+
+
+def evaluate_killswitch(state: RiskState, total_equity_usdc: int, now_ms: int) -> tuple[RiskState, bool]:
+    """Latch the kill-switch if equity is at/below anchor minus the daily loss limit."""
+    if state.killswitch_halted:
+        return state, False
+    floor = state.day_anchor_equity_usdc - DAILY_LOSS_LIMIT_USDC
+    if total_equity_usdc <= floor:
+        return (
+            replace(
+                state,
+                killswitch_halted=True,
+                killswitch_reason=RISK_KILLSWITCH,
+                killswitch_ts=now_ms,
+                updated_ts=now_ms,
+            ),
+            True,
+        )
+    return state, False
+
+
+def roll_day(state: RiskState, total_equity_usdc: int, now_ms: int) -> tuple[RiskState, bool]:
+    """Re-anchor on UTC day change without clearing a latched kill-switch."""
+    day = utc_day(now_ms)
+    if day == state.day_utc:
+        return state, False
+    updated = replace(state, day_utc=day, updated_ts=now_ms)
+    if not state.killswitch_halted:
+        updated = replace(updated, day_anchor_equity_usdc=total_equity_usdc)
+    return updated, True
+
+
+def on_settlement(state: RiskState, pnl_net_usdc: int, closed_ts_ms: int) -> tuple[RiskState, bool]:
+    """Update loss streak and trigger cooldown on the 4th consecutive losing settlement."""
+    if pnl_net_usdc < 0:
+        streak = state.loss_streak + 1
+        if streak >= LOSS_STREAK_LIMIT:
+            return (
+                replace(
+                    state,
+                    loss_streak=0,
+                    cooldown_until=closed_ts_ms + COOLDOWN_MS,
+                    last_settlement_ts=closed_ts_ms,
+                    updated_ts=closed_ts_ms,
+                ),
+                True,
+            )
+        return (
+            replace(
+                state,
+                loss_streak=streak,
+                last_settlement_ts=closed_ts_ms,
+                updated_ts=closed_ts_ms,
+            ),
+            False,
+        )
+    return (
+        replace(
+            state,
+            loss_streak=0,
+            last_settlement_ts=closed_ts_ms,
+            updated_ts=closed_ts_ms,
+        ),
+        False,
+    )
+
+
+def entry_block_reason(state: RiskState, now_ms: int) -> str | None:
+    """Return why new entries are blocked, or None when entries are allowed."""
+    if state.killswitch_halted:
+        return "killswitch"
+    if now_ms < state.cooldown_until:
+        return "cooldown"
+    return None
+
+
+def reset_killswitch(
+    state: RiskState, total_equity_usdc: int, now_ms: int, reason: str | None = None
+) -> RiskState:
+    """Clear latch and streak, re-anchor to current equity, preserve active cooldown."""
+    _ = reason  # reason is persisted in the audit event by the caller
+    return replace(
+        state,
+        day_anchor_equity_usdc=total_equity_usdc,
+        killswitch_halted=False,
+        killswitch_reason=None,
+        killswitch_ts=None,
+        loss_streak=0,
+        updated_ts=now_ms,
+    )
+
+
+def recover(
+    state: RiskState, total_equity_usdc: int, now_ms: int
+) -> tuple[RiskState, bool, bool]:
+    """Startup/crash recovery: preserve latch/cooldown, clear stale loss streak.
+
+    Returns (new_state, did_roll_day, was_halted_on_entry). A persisted latch can only be
+    cleared explicitly through reset_killswitch.
+    """
+    was_halted = state.killswitch_halted
+    updated = replace(state, loss_streak=0, updated_ts=now_ms)
+    updated, rolled = roll_day(updated, total_equity_usdc, now_ms)
+    return updated, rolled, was_halted

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.jay.turbo-edge.bot</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/johnpaulculala/projects/turbo-edge/.venv/bin/python</string>
+        <string>-m</string>
+        <string>turbo_edge</string>
+        <string>run</string>
+        <string>--db</string>
+        <string>/Users/johnpaulculala/projects/turbo-edge/data/turbo_edge.db</string>
+        <string>--seed</string>
+        <string>42</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/johnpaulculala/projects/turbo-edge</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>TURBO_EDGE_PAPER_MODE</key>
+        <string>true</string>
+        <key>TURBO_EDGE_DB_PATH</key>
+        <string>/Users/johnpaulculala/projects/turbo-edge/data/turbo_edge.db</string>
+        <key>TURBO_EDGE_LOG_DIR</key>
+        <string>/Users/johnpaulculala/projects/turbo-edge/logs</string>
+        <key>TURBO_EDGE_DASHBOARD_PORT</key>
+        <string>8502</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/Users/johnpaulculala/projects/turbo-edge/logs/bot.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/johnpaulculala/projects/turbo-edge/logs/bot.err.log</string>
+</dict>
+</plist>
