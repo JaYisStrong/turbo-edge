@@ -176,3 +176,36 @@ def test_phase_c_gate_and_limit():
     mismatch['spot_mid'] = Decimal("89550")
     mismatch['books'] = books("0.83", "0.84", "0.15", "0.16")
     assert evaluate_signal(inp(**mismatch)) is None
+
+
+def test_phase_b_down_probability_uses_negative_direction_sign():
+    down_window = window("ETH", strike="3000")
+    down_books = books("0.28", "0.30", "0.69", "0.70")
+    plan = evaluate_signal(
+        inp(
+            asset="ETH",
+            window=down_window,
+            now_ms=1_700_000_100_000 + 301_000,
+            s0=Decimal("3000"),
+            spot_mid=Decimal("2970"),
+            micro_ref=Decimal("2995"),
+            sigma_1m=0.002,
+            books=down_books,
+        )
+    )
+    assert plan is not None
+    assert plan.side == Side.DOWN
+    assert plan.intent_role == Role.TAKER
+    assert plan.shares == 5
+
+    from turbo_edge.strategy import compute_phase_b_edge
+
+    metrics = compute_phase_b_edge(
+        "ETH",
+        Decimal("0.70"),
+        0.002,
+        599.0,
+        2970 / 3000,
+    )
+    assert isinstance(metrics["edge"], Decimal)
+    assert metrics["p_model"] > 0.50

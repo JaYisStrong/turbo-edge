@@ -14,7 +14,7 @@ import json
 import os
 from collections import deque
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from typing import Any
 
 from turbo_edge import ledger, risk
@@ -41,7 +41,7 @@ from turbo_edge.execution import (
     taker_execution,
 )
 from turbo_edge.latency import LatencyModel
-from turbo_edge.money import principal_usdc, taker_fee_usdc
+from turbo_edge.money import ASSETS, principal_usdc, taker_fee_usdc
 from turbo_edge.orderbook import OrderBook
 from turbo_edge.settlement import gamma_verdict, resolve_outcome, settlement_for_order
 from turbo_edge.strategy import (
@@ -104,6 +104,7 @@ class Engine:
         self.working_orders: dict[str, Order] = {}
         self.filled_unsettled: dict[str, Order] = {}
         self.runtime: dict[str, OrderRuntime] = {}
+        self.active_tick_sizes: dict[tuple[str, Side], Decimal] = {}
         self.integrity_ok = True
         self._last_heartbeat_ts: int | None = None
 
@@ -264,6 +265,24 @@ class Engine:
         state.pm_last_ts[side] = int(ts_ms)
         self._after_book_change(asset, int(ts_ms))
 
+    def on_tick_size_change(
+        self,
+        asset: str,
+        side: Side,
+        tick_size: Decimal | str,
+        ts_ms: int,
+    ) -> None:
+        """Apply a live CLOB tick-size update for a specific outcome token."""
+        tick = Decimal(tick_size)
+        if tick <= 0:
+            return
+        self.active_tick_sizes[(asset, side)] = tick
+        self.db.add_event(
+            "tick_size_change",
+            {"asset": asset, "side": side.value, "tick_size": str(tick)},
+            ts_ms,
+        )
+
     def _after_book_change(self, asset: str, ts_ms: int) -> None:
         order = self.working_by_asset.get(asset)
         if order is not None and order.status in {OrderStatus.OPEN, OrderStatus.CANCEL_PENDING}:
@@ -339,8 +358,8 @@ class Engine:
 
     def _hard_cutoff(self, asset: str, window_id: str, ts_ms: int) -> None:
         order = self.working_by_asset.get(asset)
-        if order is not None and order.window_id == window_id and order.status is OrderStatus.OPEN:
-            self.trigger_cancel(order.order_id, ts_ms, CancelReason.WINDOW_CLOSE.value)
+        if order is not None and order.window_id == window_id:
+            self._force_cancel(order, ts_ms, CancelReason.WINDOW_CLOSE.value)
 
     def _close_fallback(self, asset: str, window_id: str, ts_ms: int) -> None:
         window = self.db.get_window(window_id)
@@ -401,6 +420,8 @@ class Engine:
             return False
         if asset in self.working_by_asset or asset in self.filled_unsettled:
             return False
+        if len(self.filled_unsettled) >= 5:
+            return False
         if now_ms >= window.t_end_ms:
             return False
         if not self._feeds_fresh(state, now_ms):
@@ -448,8 +469,11 @@ class Engine:
 
     def _submit_plan(self, asset: str, window: Window, plan: Any, now_ms: int) -> bool:
         order_id = f"ord:{window.window_id}:{plan.phase.value}"
-        cost = _order_cost(plan.shares, plan.limit_price, asset)
+        tick_size = self.active_tick_sizes.get((asset, plan.side), Decimal("0.01"))
+        limit_price = plan.limit_price.quantize(tick_size, rounding=ROUND_DOWN)
+        cost = _order_cost(plan.shares, limit_price, asset)
         snapshot = dict(plan.snapshot)
+        snapshot["limit_price"] = str(limit_price)
         below_minimum = plan.shares < MIN_SHARES
         if below_minimum or cost > self.db.get_balance().available_usdc:
             reject_reason = (
@@ -464,7 +488,7 @@ class Engine:
                 phase=plan.phase,
                 side=plan.side,
                 intent_role=plan.intent_role,
-                limit_price=plan.limit_price,
+                limit_price=limit_price,
                 requested_shares=plan.shares,
                 order_cost_usdc=cost,
                 signal_ts=now_ms,
@@ -498,7 +522,7 @@ class Engine:
             phase=plan.phase,
             side=plan.side,
             intent_role=plan.intent_role,
-            limit_price=plan.limit_price,
+            limit_price=limit_price,
             requested_shares=plan.shares,
             order_cost_usdc=cost,
             signal_ts=now_ms,
@@ -523,7 +547,7 @@ class Engine:
                     "phase": plan.phase.value,
                     "side": plan.side.value,
                     "intent_role": plan.intent_role.value,
-                    "limit_price": str(plan.limit_price),
+                    "limit_price": str(limit_price),
                     "shares": plan.shares,
                     "arrival_ts": arrival_ts,
                 },
@@ -543,6 +567,18 @@ class Engine:
         window = state.window
         if window is None or window.window_id != order.window_id or ts_ms >= window.t_end_ms:
             self._reject_order(order, ts_ms, RejectReason.WINDOW_CLOSED.value)
+            return
+        if ts_ms >= window.t_start_ms + HARD_CUTOFF_SECONDS * 1000:
+            self._reject_order(order, ts_ms, RejectReason.WINDOW_CLOSED.value)
+            return
+        balance = self.db.get_balance()
+        if balance.reserved_usdc < order.order_cost_usdc:
+            self._reject_order(
+                order,
+                ts_ms,
+                RejectReason.INSUFFICIENT_SETTLED_CASH_AT_ARRIVAL.value,
+                release_reservation=False,
+            )
             return
         self._refresh_risk(ts_ms)
         if risk.entry_block_reason(self.db.get_risk_state(), ts_ms) is not None:
@@ -568,6 +604,12 @@ class Engine:
             )
             if execution is None:
                 self._reject_order(order, ts_ms, RejectReason.INSUFFICIENT_DEPTH.value)
+            elif execution.principal_usdc + execution.fee_usdc > order.order_cost_usdc:
+                self._reject_order(
+                    order,
+                    ts_ms,
+                    RejectReason.INSUFFICIENT_SETTLED_CASH_AT_ARRIVAL.value,
+                )
             else:
                 self._fill_order(order, ts_ms, execution)
             return
@@ -578,6 +620,12 @@ class Engine:
             )
             if execution is None:
                 self._reject_order(order, ts_ms, RejectReason.INSUFFICIENT_DEPTH.value)
+            elif execution.principal_usdc + execution.fee_usdc > order.order_cost_usdc:
+                self._reject_order(
+                    order,
+                    ts_ms,
+                    RejectReason.INSUFFICIENT_SETTLED_CASH_AT_ARRIVAL.value,
+                )
             else:
                 self._fill_order(order, ts_ms, execution)
             return
@@ -644,11 +692,18 @@ class Engine:
         self._refresh_risk(ts_ms)
         return True
 
-    def _reject_order(self, order: Order, ts_ms: int, reason: str) -> None:
+    def _reject_order(
+        self,
+        order: Order,
+        ts_ms: int,
+        reason: str,
+        *,
+        release_reservation: bool = True,
+    ) -> None:
         if order.status in TERMINAL_STATUSES:
             return
         ensure_transition(order.status, OrderStatus.REJECTED)
-        reserved = order.status in {
+        reserved = release_reservation and order.status in {
             OrderStatus.CREATED,
             OrderStatus.IN_FLIGHT,
             OrderStatus.OPEN,
@@ -704,6 +759,19 @@ class Engine:
     def _on_cancel_arrival(self, order_id: str, ts_ms: int) -> None:
         order = self.working_orders.get(order_id)
         if order is None or order.status is not OrderStatus.CANCEL_PENDING:
+            return
+        state = self.states[order.asset]
+        ask = state.books[order.side].best_ask()
+        if ask is not None and ask <= order.limit_price:
+            self._fill_order(order, ts_ms, maker_execution(order))
+            return
+        runtime = self.runtime.get(order_id)
+        if (
+            runtime is not None
+            and order.queue_ahead is not None
+            and runtime.print_volume > order.queue_ahead
+        ):
+            self._fill_order(order, ts_ms, maker_execution(order))
             return
         ensure_transition(order.status, OrderStatus.CANCELED)
         with self.db.transaction():
@@ -761,8 +829,13 @@ class Engine:
 
     def _cancel_open_working(self, ts_ms: int, reason: str) -> None:
         for order in list(self.working_by_asset.values()):
-            if order.status is OrderStatus.OPEN:
-                self.trigger_cancel(order.order_id, ts_ms, reason)
+            if order.status in {
+                OrderStatus.CREATED,
+                OrderStatus.IN_FLIGHT,
+                OrderStatus.OPEN,
+                OrderStatus.CANCEL_PENDING,
+            }:
+                self._force_cancel(order, ts_ms, reason)
 
     def _update_retrace(self, asset: str, ts_ms: int) -> None:
         order = self.working_by_asset.get(asset)
@@ -791,8 +864,8 @@ class Engine:
         balance = self.db.get_balance()
         total = balance.total_equity_usdc
         original = self.db.get_risk_state()
-        state, tripped = risk.evaluate_killswitch(original, total, now_ms)
-        state, rolled = risk.roll_day(state, total, now_ms)
+        state, rolled = risk.roll_day(original, total, now_ms)
+        state, tripped = risk.evaluate_killswitch(state, total, now_ms)
         if state != original:
             self.db.save_risk_state(state)
         if rolled:
@@ -876,6 +949,9 @@ class Engine:
             )
             self.db.save_settlement(settlement)
             self._store_window(window)
+            state = self.db.get_risk_state()
+            state, cooldown = risk.on_settlement(state, pnl_net, closed_ms)
+            self.db.save_risk_state(state)
             self.db.add_event(
                 "window_settled",
                 {
@@ -895,9 +971,6 @@ class Engine:
         if won and unlock_at is not None:
             self._schedule(unlock_at, "redeem", order.order_id)
 
-        state = self.db.get_risk_state()
-        state, cooldown = risk.on_settlement(state, pnl_net, closed_ms)
-        self.db.save_risk_state(state)
         if cooldown:
             self.db.add_event(
                 "cooldown_triggered",
@@ -907,6 +980,33 @@ class Engine:
             self._cancel_open_working(ts_ms, CancelReason.RISK_COOLDOWN.value)
         self._refresh_risk(ts_ms)
         return settlement
+
+    def settle_windows(
+        self,
+        entries: list[tuple[str, str, int, Decimal | str, str]],
+    ) -> list[Settlement]:
+        """Settle simultaneous closes deterministically by close time and asset priority."""
+        priority = {asset: index for index, asset in enumerate(ASSETS)}
+        ordered = sorted(
+            entries,
+            key=lambda item: (
+                item[2],
+                priority.get(item[0], len(priority)),
+                item[1],
+            ),
+        )
+        settled: list[Settlement] = []
+        for asset, window_id, ts_ms, close_price, source in ordered:
+            settlement = self.settle_window(
+                asset,
+                window_id,
+                ts_ms,
+                close_price,
+                source,
+            )
+            if settlement is not None:
+                settled.append(settlement)
+        return settled
 
     def _redeem_order(self, order_id: str, ts_ms: int) -> bool:
         settlement = self.db.get_settlement(order_id)
@@ -1011,6 +1111,85 @@ class Engine:
             if order is not None and order.status is OrderStatus.OPEN:
                 self.trigger_cancel(order.order_id, ts_ms, CancelReason.FEED_RESET.value)
 
+    def handle_invalid_pm_book(
+        self,
+        asset: str,
+        ts_ms: int,
+        token_id: str,
+        error: str,
+    ) -> None:
+        """Mark a failed REST reseed as invalid and fail closed for that asset."""
+        state = self.states[asset]
+        state.pm_last_ts = {Side.UP: 0, Side.DOWN: 0}
+        self.db.add_event(
+            "invalid_book",
+            {
+                "asset": asset,
+                "token_id": token_id,
+                "error": error,
+                "reason": "polymarket_rest_reseed_failed",
+            },
+            ts_ms,
+        )
+        order = self.working_by_asset.get(asset)
+        if order is not None:
+            self._force_cancel(order, ts_ms, CancelReason.FEED_RESET.value)
+
+    def _fetch_recovery_close(self, asset: str, window: Window) -> Decimal | None:
+        """Fetch S_end from Binance REST, with a last-known-bookTicker fallback."""
+        import httpx
+
+        from turbo_edge.feeds_binance import SYMBOLS
+
+        symbol = SYMBOLS.get(asset)
+        if symbol is None:
+            return None
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                response = client.get(
+                    "https://api.binance.com/api/v3/klines",
+                    params={
+                        "symbol": symbol,
+                        "interval": "1m",
+                        "startTime": (window.t_end_ms - 60_000),
+                        "limit": 2,
+                    },
+                )
+                response.raise_for_status()
+                rows = response.json()
+                if isinstance(rows, list):
+                    target_open_ms = window.t_end_ms - 60_000
+                    for row in rows:
+                        if not isinstance(row, list) or len(row) < 5:
+                            continue
+                        if int(row[0]) == target_open_ms:
+                            return Decimal(str(row[4]))
+        except Exception as exc:  # noqa: BLE001 - recovery fallback must fail closed
+            self.db.add_event(
+                "binance_recovery_fetch_error",
+                {"asset": asset, "window_id": window.window_id, "error": str(exc)},
+                window.t_end_ms,
+            )
+
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                response = client.get(
+                    "https://api.binance.com/api/v3/ticker/bookTicker",
+                    params={"symbol": symbol},
+                )
+                response.raise_for_status()
+                payload = response.json()
+                if isinstance(payload, dict):
+                    bid = Decimal(str(payload["bidPrice"]))
+                    ask = Decimal(str(payload["askPrice"]))
+                    if bid > 0 and ask >= bid:
+                        return (bid + ask) / 2
+        except Exception:
+            pass
+
+        state = self.states[asset]
+        return self._mid_at_or_before(state, window.t_end_ms)
+
     def recover(self, now_ms: int) -> list[str]:
         """Startup reconciliation: preserve latch/positions, cancel phantoms, redeem matured."""
         errors = self.db.reconcile()
@@ -1041,13 +1220,22 @@ class Engine:
         for asset, order in list(self.filled_unsettled.items()):
             window = self.db.get_window(order.window_id)
             if window is not None and window.t_end_ms <= now_ms:
-                if window.open_strike is not None and window.close_price is not None:
+                close_price = window.close_price
+                recovery_source = "recovery_stored_close"
+                if close_price is None:
+                    close_price = self._fetch_recovery_close(asset, window)
+                    if close_price is not None:
+                        window.close_price = close_price
+                        window.updated_ts = now_ms
+                        self._store_window(window)
+                        recovery_source = "recovery_binance_close"
+                if window.open_strike is not None and close_price is not None:
                     self.settle_window(
                         asset,
                         window.window_id,
                         now_ms,
-                        window.close_price,
-                        "recovery_stored_close",
+                        close_price,
+                        recovery_source,
                     )
         return []
 

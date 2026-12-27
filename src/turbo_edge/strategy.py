@@ -21,7 +21,7 @@ from decimal import Decimal
 from turbo_edge.domain import Phase, Role, Side, Window
 from turbo_edge.money import CENT, ONE, asset_fee_rate
 from turbo_edge.orderbook import OrderBook, favored_side
-from turbo_edge.volatility import compute_signal_metrics, sigma_remaining
+from turbo_edge.volatility import normal_cdf, sigma_remaining
 
 PHASE_A_MS = (60_000, 270_000)
 PHASE_B_MS = (300_000, 570_000)
@@ -34,7 +34,7 @@ PHASE_C_ASK = (Decimal("0.80"), Decimal("0.93"))
 PHASE_B_MAKER_SPREAD = Decimal("0.02")
 PHASE_B_TAKER_SPREAD = Decimal("0.01")
 PHASE_B_SIGNED_RETURN = 0.0018
-PHASE_B_EDGE_THRESHOLD = 0.025
+PHASE_B_EDGE_THRESHOLD = Decimal("0.025")
 PHASE_C_X_MULT = 1.25
 WINDOW_SECONDS = 900
 HARD_CUTOFF_SECONDS = 870
@@ -200,11 +200,12 @@ def _evaluate_phase_b(
     if ratio <= 0:
         return None
     x = math.log(ratio)
-    z = x / sigma_rem
+    z = direction.direction * x / sigma_rem
     p_model = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
     fee_rate = asset_fee_rate(inp.asset)
     fee_per_share = fee_rate * favored_ask * (ONE - favored_ask)
-    edge = p_model - float(favored_ask) - float(fee_per_share)
+    p_model_decimal = Decimal(str(p_model))
+    edge = p_model_decimal - favored_ask - fee_per_share
     if edge <= PHASE_B_EDGE_THRESHOLD:
         return None
     snapshot = _base_snapshot(
@@ -299,12 +300,22 @@ def evaluate_signal(inp: StrategyInput) -> OrderPlan | None:
 
 def compute_phase_b_edge(
     asset: str, ask: Decimal, sigma_1m: float, tau_seconds: float, ratio: float
-) -> dict[str, float | None]:
+) -> dict[str, float | Decimal | None]:
     """Expose Phase-B model diagnostics for tests and analytics."""
     sigma_rem = sigma_remaining(sigma_1m, tau_seconds)
     if sigma_rem is None or sigma_rem <= 0 or ratio <= 0:
         return {"sigma_rem": sigma_rem, "x": None, "z": None, "p_model": None, "edge": None}
-    metrics = compute_signal_metrics(ratio, sigma_rem)
-    fee_per_share = float(asset_fee_rate(asset) * ask * (ONE - ask))
-    edge = metrics["p_model"] - float(ask) - fee_per_share
-    return {"sigma_rem": sigma_rem, "fee_per_share": fee_per_share, "edge": edge, **metrics}
+    x = math.log(ratio)
+    direction = -1 if ratio < 1.0 else 1
+    z = direction * x / sigma_rem
+    p_model = normal_cdf(z)
+    metrics = {"x": x, "z": z, "p_model": p_model}
+    fee_per_share = asset_fee_rate(asset) * ask * (ONE - ask)
+    p_model_decimal = Decimal(str(metrics["p_model"]))
+    edge = p_model_decimal - ask - fee_per_share
+    return {
+        "sigma_rem": sigma_rem,
+        "fee_per_share": fee_per_share,
+        "edge": edge,
+        **metrics,
+    }

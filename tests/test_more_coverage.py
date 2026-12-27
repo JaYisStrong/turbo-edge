@@ -44,6 +44,9 @@ def test_config_validation(tmp_path):
     assert s.dashboard_port == 8502
     with pytest.raises(ConfigError):
         load_settings({"TURBO_EDGE_PAPER_MODE": "false"})
+    for invalid_paper_mode in ("True", "1", "yes", "on", " true"):
+        with pytest.raises(ConfigError):
+            load_settings({"TURBO_EDGE_PAPER_MODE": invalid_paper_mode})
     with pytest.raises(ConfigError):
         load_settings({"TURBO_EDGE_DASHBOARD_PORT": "9999"})
     with pytest.raises(ConfigError):

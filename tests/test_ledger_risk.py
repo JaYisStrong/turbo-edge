@@ -247,3 +247,13 @@ def test_recover_preserves_latch_clears_streak_and_rolls_day():
     recovered2, rolled2, was_halted2 = risk.recover(day_state, 35_000_000, 86_401_000)
     assert rolled2 and not was_halted2
     assert recovered2.day_anchor_equity_usdc == 35_000_000
+
+
+def test_reconcile_detects_total_equity_bucket_mismatch(database):
+    database.conn.execute(
+        "UPDATE account_ledger SET total_equity = 39_000_000 "
+        "WHERE seq = (SELECT MAX(seq) FROM account_ledger)"
+    )
+    database.conn.commit()
+    errors = database.reconcile()
+    assert any("total_equity mismatch" in error for error in errors)

@@ -87,6 +87,18 @@ def test_gamma_client_backoff_404_then_success():
     assert len(http.calls) == 3
 
 
+def test_gamma_fetch_outcome_and_unresolved_values():
+    payload = sample_gamma()
+    payload["markets"][0]["outcomePrices"] = "[\"1\",\"0\"]"
+    client = GammaClient(FakeHttp([FakeResp(200, payload)]), sleep=lambda _: None)
+    assert client.fetch_outcome("BTC", 1_700_000_100) is Side.UP
+
+    ambiguous = sample_gamma()
+    ambiguous["markets"][0]["outcomePrices"] = "[\"0.5\",\"0.5\"]"
+    client = GammaClient(FakeHttp([FakeResp(200, ambiguous)]), sleep=lambda _: None)
+    assert client.fetch_outcome("BTC", 1_700_000_100) is None
+
+
 def test_gamma_client_fails_closed_after_retries():
     sleeps = []
     http = FakeHttp([FakeResp(500), FakeResp(500)])
@@ -124,6 +136,7 @@ def test_polymarket_parser_registry_and_watchdog():
     assert reg.resolve("missing") is None
     sub = json.loads(build_subscription(reg.tokens()))
     assert set(sub["assets_ids"]) == {"UPTOK", "DOWNTOK"} and sub["type"] == "market"
+    assert sub["initial_dump"] is True
 
     # PONG first
     assert parse_polymarket_message("PONG")[0].kind == "pong"
@@ -144,3 +157,37 @@ def test_polymarket_parser_registry_and_watchdog():
 
     assert not is_feed_silent(100.0, 114.9, threshold=15.0)
     assert is_feed_silent(100.0, 115.1, threshold=15.0)
+
+
+def test_polymarket_registry_prunes_expired_window_tokens():
+    reg = TokenRegistry()
+    current = Window(
+        window_id="btc-updown-15m-current",
+        asset="BTC",
+        t_start=1,
+        t_end=901,
+        slug="btc-updown-15m-current",
+        up_token_id="UP-CURRENT",
+        down_token_id="DOWN-CURRENT",
+    )
+    next_window = Window(
+        window_id="btc-updown-15m-next",
+        asset="BTC",
+        t_start=901,
+        t_end=1801,
+        slug="btc-updown-15m-next",
+        up_token_id="UP-NEXT",
+        down_token_id="DOWN-NEXT",
+    )
+    reg.register(current)
+    reg.register(next_window)
+    reg.prune({"btc-updown-15m-next"})
+    assert reg.resolve("UP-CURRENT") is None
+    assert reg.resolve("UP-NEXT") is not None
+
+
+def test_polymarket_registry_tracks_active_tick_size_per_token():
+    reg = TokenRegistry()
+    assert reg.active_tick_size("UPTOK") == Decimal("0.01")
+    reg.set_tick_size("UPTOK", Decimal("0.001"))
+    assert reg.active_tick_size("UPTOK") == Decimal("0.001")

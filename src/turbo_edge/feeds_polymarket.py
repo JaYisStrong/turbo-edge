@@ -43,6 +43,7 @@ class TokenRegistry:
 
     def __init__(self) -> None:
         self._refs: dict[str, TokenRef] = {}
+        self._tick_sizes: dict[str, Decimal] = {}
 
     def register(self, window: Window) -> list[str]:
         added: list[str] = []
@@ -60,15 +61,30 @@ class TokenRegistry:
             return None
         return self._refs.get(token_id)
 
+    def set_tick_size(self, token_id: str, tick_size: Decimal) -> None:
+        if tick_size > 0:
+            self._tick_sizes[token_id] = tick_size
+
+    def active_tick_size(self, token_id: str) -> Decimal:
+        return self._tick_sizes.get(token_id, Decimal("0.01"))
+
     def tokens(self) -> list[str]:
         return sorted(self._refs)
+
+    def prune(self, keep_window_ids: set[str]) -> None:
+        """Drop expired/currently unrelated window token mappings."""
+        for token_id, ref in list(self._refs.items()):
+            if ref.window_id not in keep_window_ids:
+                del self._refs[token_id]
 
     def __len__(self) -> int:
         return len(self._refs)
 
 
 def build_subscription(token_ids: list[str]) -> str:
-    return json.dumps({"assets_ids": list(token_ids), "type": "market"})
+    return json.dumps(
+        {"assets_ids": list(token_ids), "type": "market", "initial_dump": True}
+    )
 
 
 def parse_levels(value: Any) -> tuple[tuple[Decimal, int], ...]:
@@ -224,6 +240,8 @@ class PolymarketFeed:
         on_trade: Callable,
         on_connect: Callable,
         on_disconnect: Callable,
+        on_tick_size_change: Callable | None = None,
+        on_invalid_book: Callable | None = None,
         *,
         ws_url: str = CLOB_WS_URL,
         rest_url: str = CLOB_REST_URL,
@@ -234,10 +252,18 @@ class PolymarketFeed:
         self.on_trade = on_trade
         self.on_connect = on_connect
         self.on_disconnect = on_disconnect
+        self.on_tick_size_change = on_tick_size_change
+        self.on_invalid_book = on_invalid_book
         self.ws_url = ws_url
         self.rest_url = rest_url
 
-    def _dispatch(self, event: PmEvent, ref: TokenRef, ts_ms: int) -> bool:
+    def _dispatch(
+        self,
+        event: PmEvent,
+        ref: TokenRef,
+        ts_ms: int,
+        registry: TokenRegistry,
+    ) -> bool:
         if event.kind == "book":
             self.on_book(ref.asset, ref.side, ts_ms, list(event.bids), list(event.asks))
             return True
@@ -250,6 +276,16 @@ class PolymarketFeed:
             self.on_trade(ref.asset, ref.side, ts_ms, event.price, event.size)
             return True
         if event.kind == "tick_size_change":
+            if event.tick_size is not None and ref is not None:
+                if event.token_id:
+                    registry.set_tick_size(event.token_id, event.tick_size)
+                if self.on_tick_size_change is not None:
+                    self.on_tick_size_change(
+                        ref.asset,
+                        ref.side,
+                        event.tick_size,
+                        ts_ms,
+                    )
             return True
         return False
 
@@ -267,11 +303,21 @@ class PolymarketFeed:
                     payload = response.json()
                     if isinstance(payload, dict):
                         payload = {"event_type": "book", "asset_id": token_id, **payload}
+                        got_book = False
                         for event in parse_polymarket_message(json.dumps(payload)):
                             if event.kind == "book":
-                                self._dispatch(event, ref, ts_ms)
-                except Exception:
-                    continue
+                                got_book = True
+                                self._dispatch(event, ref, ts_ms, registry)
+                        if not got_book:
+                            raise ValueError("REST book response has no valid book snapshot")
+                except Exception as exc:
+                    if self.on_invalid_book is not None:
+                        self.on_invalid_book(
+                            ref.asset,
+                            ts_ms,
+                            token_id,
+                            str(exc),
+                        )
 
     async def run(self, registry: TokenRegistry) -> None:  # pragma: no cover - network boundary
         import websockets
@@ -283,6 +329,8 @@ class PolymarketFeed:
                 await asyncio.sleep(1.0)
                 continue
             ping_task: asyncio.Task[None] | None = None
+            subscription_task: asyncio.Task[None] | None = None
+            watchdog_task: asyncio.Task[None] | None = None
             try:
                 async with websockets.connect(self.ws_url, open_timeout=10, close_timeout=5) as ws:
                     await ws.send(build_subscription(token_ids))
@@ -296,11 +344,36 @@ class PolymarketFeed:
                             await ws.send("PING")
 
                     ping_task = asyncio.create_task(_ping())
-                    last_data = time.monotonic()
+                    subscribed_ids = set(token_ids)
+
+                    async def _subscription_updates() -> None:
+                        nonlocal subscribed_ids
+                        while True:
+                            await asyncio.sleep(1.0)
+                            current_ids = set(self.token_provider())
+                            if current_ids and current_ids != subscribed_ids:
+                                await ws.send(build_subscription(sorted(current_ids)))
+                                subscribed_ids = current_ids
+
+                    subscription_task = asyncio.create_task(_subscription_updates())
+                    last_data = [time.monotonic()]
+
+                    async def _watchdog(last_data: list[float] = last_data) -> None:
+                        while True:
+                            await asyncio.sleep(1.0)
+                            if is_feed_silent(
+                                last_data[0],
+                                time.monotonic(),
+                                threshold=SILENCE_TIMEOUT_SEC,
+                            ):
+                                await ws.close()
+                                return
+
+                    watchdog_task = asyncio.create_task(_watchdog())
                     while True:
                         raw = await asyncio.wait_for(ws.recv(), timeout=SILENCE_TIMEOUT_SEC)
                         now_mono = time.monotonic()
-                        if is_feed_silent(last_data, now_mono):
+                        if is_feed_silent(last_data[0], now_mono):
                             break
                         events = parse_polymarket_message(raw)
                         if not events or events[0].kind == "pong":
@@ -309,10 +382,10 @@ class PolymarketFeed:
                         got_data = False
                         for event in events:
                             ref = registry.resolve(event.token_id)
-                            if ref is not None and self._dispatch(event, ref, ts_ms):
+                            if ref is not None and self._dispatch(event, ref, ts_ms, registry):
                                 got_data = True
                         if got_data:
-                            last_data = now_mono
+                            last_data[0] = now_mono
                     backoff = 1.0
             except asyncio.CancelledError:
                 raise
@@ -323,3 +396,7 @@ class PolymarketFeed:
             finally:
                 if ping_task is not None:
                     ping_task.cancel()
+                if subscription_task is not None:
+                    subscription_task.cancel()
+                if watchdog_task is not None:
+                    watchdog_task.cancel()

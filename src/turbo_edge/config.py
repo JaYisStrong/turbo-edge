@@ -32,10 +32,6 @@ class Settings:
     paper_mode: bool = True
 
 
-def _parse_bool(value: str) -> bool:
-    return value.strip().lower() in {"1", "true", "yes", "on"}
-
-
 def load_settings(
     env: Mapping[str, str] | None = None,
     *,
@@ -44,7 +40,7 @@ def load_settings(
     """Load settings from the environment, failing closed unless paper mode is on."""
     source = os.environ if env is None else env
     paper_raw = source.get("TURBO_EDGE_PAPER_MODE", "true")
-    if not _parse_bool(paper_raw):
+    if paper_raw != "true":
         raise ConfigError(
             "turbo-edge is strictly paper-only: TURBO_EDGE_PAPER_MODE must be true"
         )

@@ -603,6 +603,23 @@ class Database:
             return [f"ledger unreadable: {exc}"]
         if balance.available_usdc < 0:
             errors.append("available bucket is negative")
+        row = self._execute(
+            "SELECT total_equity, available_usdc, reserved_usdc, "
+            "locked_open_usdc, pending_redemption_usdc "
+            "FROM account_ledger ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        if row is not None:
+            bucket_sum = (
+                int(row["available_usdc"])
+                + int(row["reserved_usdc"])
+                + int(row["locked_open_usdc"])
+                + int(row["pending_redemption_usdc"])
+            )
+            if int(row["total_equity"]) != bucket_sum:
+                errors.append(
+                    "total_equity mismatch: "
+                    f"ledger={row['total_equity']} buckets={bucket_sum}"
+                )
         placeholders = ",".join("?" for _ in NON_TERMINAL)
         row = self._execute(
             f"SELECT COALESCE(SUM(order_cost_usdc), 0) AS total FROM orders WHERE status IN ({placeholders})",

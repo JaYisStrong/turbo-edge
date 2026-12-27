@@ -205,3 +205,14 @@ class GammaClient:
             raise DiscoveryError(f"unsupported asset: {asset}")
         payload = self.fetch_event(asset, t_start)
         return window_from_gamma(payload, asset, t_start, now_ms)
+
+    def fetch_outcome(self, asset: str, t_start: int) -> Side | None:
+        """Fetch and map Gamma outcomePrices for an already-discovered window."""
+        payload = self.fetch_event(asset, t_start)
+        markets = payload.get("markets")
+        if not isinstance(markets, list) or not markets:
+            return None
+        market = markets[0]
+        if not isinstance(market, dict):
+            return None
+        return outcome_prices_to_side(market.get("outcomePrices"))

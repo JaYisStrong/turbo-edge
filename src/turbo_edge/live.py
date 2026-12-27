@@ -174,24 +174,50 @@ async def _live_loop(engine: Engine, registry: TokenRegistry, gamma: GammaClient
         on_trade=engine.on_trade,
         on_connect=lambda ts: engine.db.add_event("polymarket_connected", {"tokens": len(registry)}, ts),
         on_disconnect=lambda ts: engine.handle_pm_disconnect(ts),
+        on_tick_size_change=engine.on_tick_size_change,
+        on_invalid_book=engine.handle_invalid_pm_book,
     )
 
     async def discovery_loop() -> None:
         nonlocal pm_task
         while True:
             await discover_once()
+            now_sec = int(time.time())
+            now_ms = now_sec * 1000
+            current, _ = window_bounds(now_sec)
+            keep_window_ids = {
+                f"{asset.lower()}-updown-15m-{start}"
+                for asset in ASSETS
+                for start in (current, current + 900)
+            }
+            registry.prune(keep_window_ids)
             tokens = set(registry.tokens())
             if tokens and pm_task is None:
                 pm_task = asyncio.create_task(pm.run(registry))
                 subscribed.update(tokens)
-            elif tokens and not tokens.issubset(subscribed):
-                if pm_task is not None:
-                    pm_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await pm_task
-                subscribed.clear()
+            elif tokens:
                 subscribed.update(tokens)
-                pm_task = asyncio.create_task(pm.run(registry), name="polymarket-feed")
+
+            for window in engine.db.list_windows(limit=100):
+                if window.t_end_ms > now_ms:
+                    continue
+                if window.resolution_status in {"mismatch", "verified"}:
+                    continue
+                try:
+                    outcome = await asyncio.to_thread(
+                        gamma.fetch_outcome,
+                        window.asset,
+                        window.t_start,
+                    )
+                except Exception as exc:  # noqa: BLE001 - verification remains incomplete and retried
+                    engine.db.add_event(
+                        "gamma_resolution_error",
+                        {"asset": window.asset, "window_id": window.window_id, "error": str(exc)},
+                        now_ms,
+                    )
+                    continue
+                if outcome is not None:
+                    engine.verify_gamma(window.asset, window.window_id, outcome, now_ms)
             await asyncio.sleep(5.0)
 
     async def tick_loop() -> None:
