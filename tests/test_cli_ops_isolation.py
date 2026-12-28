@@ -5,7 +5,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-from turbo_edge.cli import main
+from turbo_edge.cli import DEFAULT_RESET_REASON, main
 from turbo_edge.db import init_db
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,6 +87,37 @@ def test_init_db_report_reset_and_replay_cli(tmp_path):
     assert result["windows"] == 480
     assert result["settled_24h"] == 398
     assert result["reconcile_errors"] == []
+
+
+def test_reset_killswitch_without_reason_clears_latch_and_audits(tmp_path):
+    db_path = tmp_path / "reset.db"
+    d = init_db(db_path, starting_equity_usdc=40_000_000, now_ms=1)
+    st = d.get_risk_state()
+    st.killswitch_halted = True
+    st.killswitch_reason = "resolution_mismatch"
+    st.killswitch_ts = 1
+    st.updated_ts = 1
+    d.save_risk_state(st)
+    d.close()
+
+    code, out, err = run_cli("reset-killswitch", "--db", str(db_path))
+    assert code == 0, err
+    reset = json.loads(out)
+    assert reset["killswitch_halted"] is False
+    assert reset["previous_killswitch_halted"] is True
+    assert reset["reason"] == DEFAULT_RESET_REASON
+
+    d = init_db(db_path, starting_equity_usdc=40_000_000, now_ms=1)
+    state = d.get_risk_state()
+    assert state.killswitch_halted is False
+    assert state.killswitch_reason is None
+    assert state.killswitch_ts is None
+    events = d.list_events(limit=10)
+    audit = next(e for e in events if e["kind"] == "killswitch_reset")
+    assert audit["payload"]["reason"] == DEFAULT_RESET_REASON
+    assert audit["payload"]["reset_id"] == reset["reset_id"]
+    assert audit["payload"]["previous_halted"] is True
+    d.close()
 
 
 def test_dashboard_port_guard_cli(tmp_path):

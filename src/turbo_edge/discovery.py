@@ -10,6 +10,7 @@ import json
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from turbo_edge.domain import Side, Window
@@ -22,8 +23,15 @@ MAX_BACKOFF_SECONDS = 15.0
 INITIAL_BACKOFF_SECONDS = 1.0
 
 
+OUTCOME_PRICES_SUM_TOLERANCE = Decimal("0.05")
+
+
 class DiscoveryError(RuntimeError):
     """Gamma discovery failed for one asset/window; the asset must fail closed."""
+
+
+class MalformedOutcomePrices(DiscoveryError):
+    """Gamma returned corrupt/unusable outcomePrices for a resolution check."""
 
 
 def align_window_start(epoch_sec: int) -> int:
@@ -165,6 +173,50 @@ def outcome_prices_to_side(prices: Any) -> Side | None:
     return None
 
 
+def parse_outcome_prices(prices: Any) -> Side | None:
+    """Validate Gamma outcomePrices and map a resolved market to Side.
+
+    Raises ``MalformedOutcomePrices`` for missing/corrupt JSON, wrong length, non-numeric
+    or out-of-range prices, or probabilities whose sum is far from 1. Returns ``None``
+    when the prices are valid but the market is not resolved yet (e.g. ``["0.5","0.5"]``).
+    """
+    if prices is None:
+        raise MalformedOutcomePrices("Gamma outcomePrices is missing")
+    try:
+        values = prices if isinstance(prices, list) else _decode_json_list(prices, "outcomePrices")
+    except DiscoveryError as exc:
+        raise MalformedOutcomePrices(str(exc)) from exc
+    if len(values) != 2:
+        raise MalformedOutcomePrices(f"Gamma outcomePrices must have 2 values: {values!r}")
+    parsed: list[Decimal] = []
+    for raw in values:
+        if isinstance(raw, bool):
+            raise MalformedOutcomePrices(f"Gamma outcomePrices value is not numeric: {raw!r}")
+        try:
+            value = Decimal(str(raw).strip())
+        except (InvalidOperation, ValueError) as exc:
+            raise MalformedOutcomePrices(
+                f"Gamma outcomePrices value is not numeric: {raw!r}"
+            ) from exc
+        if not value.is_finite() or value < 0 or value > 1:
+            raise MalformedOutcomePrices(
+                f"Gamma outcomePrices value out of range: {raw!r}"
+            )
+        parsed.append(value)
+    total = parsed[0] + parsed[1]
+    if abs(total - Decimal("1")) > OUTCOME_PRICES_SUM_TOLERANCE:
+        raise MalformedOutcomePrices(
+            f"Gamma outcomePrices sum far from 1: {total}"
+        )
+    near_zero = Decimal("0.01")
+    near_one = Decimal("0.99")
+    if parsed[0] >= near_one and parsed[1] <= near_zero:
+        return Side.UP
+    if parsed[0] <= near_zero and parsed[1] >= near_one:
+        return Side.DOWN
+    return None
+
+
 class GammaClient:
     """HTTP client wrapper with bounded exponential backoff on 404 and transient errors."""
 
@@ -219,12 +271,12 @@ class GammaClient:
         return window_from_gamma(payload, asset, t_start, now_ms)
 
     def fetch_outcome(self, asset: str, t_start: int) -> Side | None:
-        """Fetch and map Gamma outcomePrices for an already-discovered window."""
+        """Fetch and validate Gamma outcomePrices for an already-discovered window."""
         payload = self.fetch_event(asset, t_start)
         markets = payload.get("markets")
         if not isinstance(markets, list) or not markets:
-            return None
+            raise MalformedOutcomePrices(f"Gamma event for {asset} has no markets")
         market = markets[0]
         if not isinstance(market, dict):
-            return None
-        return outcome_prices_to_side(market.get("outcomePrices"))
+            raise MalformedOutcomePrices(f"Gamma market for {asset} is malformed")
+        return parse_outcome_prices(market.get("outcomePrices"))

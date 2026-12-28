@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import logging
 import math
 import os
 from collections import deque
@@ -56,6 +57,8 @@ SPOT_BUFFER_MS = 120_000
 KLINE_CACHE_LIMIT = 128
 MAX_OPEN_POSITIONS = 8
 MAX_POSITIONS_PER_ASSET = 2
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -1214,56 +1217,159 @@ class Engine:
         return count
 
     def verify_gamma(
-        self, asset: str, window_id: str, gamma_outcome: Side, ts_ms: int
+        self, asset: str, window_id: str, gamma_outcome: Side | None, ts_ms: int
     ) -> bool | None:
-        """Cross-check local outcome against Gamma; mismatch latches halt without ledger edits."""
+        """Cross-check local outcome against Gamma's authoritative resolution.
+
+        Exact matches are marked verified. Boundary disagreements where
+        ``|ln(S_close / S_open)| <= 0.0025`` are reconciled to Gamma's official winner
+        (settlements, ledger, and window updated) without latching. Malformed Gamma
+        data or a disagreement beyond the threshold latches the kill-switch.
+        """
         window = self.db.get_window(window_id)
         if window is None:
             return None
-        window.gamma_outcome = gamma_outcome
+        if gamma_outcome is None:
+            return self._latch_resolution_mismatch(
+                window, asset, None, ts_ms, reason="malformed_outcome_prices"
+            )
         if window.outcome is None:
+            window.gamma_outcome = gamma_outcome
             window.updated_ts = ts_ms
             self._store_window(window)
             return None
-        match = gamma_verdict(window.outcome, gamma_outcome)
-        settlements = self.db.get_settlements_for_window(window_id, asset)
-        if match:
+        if gamma_verdict(window.outcome, gamma_outcome):
+            window.gamma_outcome = gamma_outcome
             window.resolution_status = "verified"
             window.updated_ts = ts_ms
             self._store_window(window)
-            for settlement in settlements:
+            for settlement in self.db.get_settlements_for_window(window_id, asset):
                 settlement.gamma_outcome = gamma_outcome
                 settlement.gamma_verified = True
                 settlement.resolution_status = "verified"
                 self.db.save_settlement(settlement)
             return True
+        if risk.resolution_mismatch_requires_latch(window.open_strike, window.close_price):
+            return self._latch_resolution_mismatch(
+                window, asset, gamma_outcome, ts_ms, reason="spot_move_exceeds_threshold"
+            )
+        return self._reconcile_resolution(window, asset, gamma_outcome, ts_ms)
 
+    def _latch_resolution_mismatch(
+        self,
+        window: Window,
+        asset: str,
+        gamma_outcome: Side | None,
+        ts_ms: int,
+        *,
+        reason: str,
+    ) -> bool:
+        window.gamma_outcome = gamma_outcome
         window.resolution_status = "mismatch"
         window.updated_ts = ts_ms
         self._store_window(window)
-        for settlement in settlements:
+        for settlement in self.db.get_settlements_for_window(window.window_id, asset):
             settlement.gamma_outcome = gamma_outcome
             settlement.gamma_verified = False
             settlement.resolution_status = "mismatch"
             self.db.save_settlement(settlement)
-        state = self.db.get_risk_state()
-        state.killswitch_halted = True
-        state.killswitch_reason = "resolution_mismatch"
-        state.killswitch_ts = ts_ms
-        state.updated_ts = ts_ms
+        state = risk.latch_resolution_mismatch(self.db.get_risk_state(), ts_ms)
         self.db.save_risk_state(state)
-        self.db.add_event(
-            "resolution_mismatch",
-            {
-                "asset": asset,
-                "window_id": window_id,
-                "local_outcome": window.outcome.value,
-                "gamma_outcome": gamma_outcome.value,
-            },
-            ts_ms,
-        )
+        payload: dict[str, Any] = {
+            "asset": asset,
+            "window_id": window.window_id,
+            "local_outcome": window.outcome.value if window.outcome else None,
+            "gamma_outcome": gamma_outcome.value if gamma_outcome else None,
+            "reason": reason,
+        }
+        if window.open_strike is not None and window.close_price is not None:
+            payload["abs_log_move"] = str(
+                risk.abs_log_move(window.open_strike, window.close_price)
+            )
+        self.db.add_event("resolution_mismatch", payload, ts_ms)
+        log.error("resolution mismatch for %s %s: %s", asset, window.window_id, payload)
         self._cancel_open_working(ts_ms, CancelReason.RISK_KILLSWITCH.value)
         return False
+
+    def _reconcile_resolution(
+        self, window: Window, asset: str, gamma_outcome: Side, ts_ms: int
+    ) -> bool:
+        local_outcome = window.outcome
+        move = (
+            risk.abs_log_move(window.open_strike, window.close_price)
+            if window.open_strike is not None and window.close_price is not None
+            else Decimal("0")
+        )
+        newly_winning: list[Settlement] = []
+        with self.db.transaction():
+            window.outcome = gamma_outcome
+            window.gamma_outcome = gamma_outcome
+            window.resolution_status = "reconciled"
+            window.updated_ts = ts_ms
+            self._store_window(window)
+            for settlement in self.db.get_settlements_for_window(window.window_id, asset):
+                previous_payout = settlement.payout_usdc
+                previous_redeemed = settlement.redeemed_ts is not None
+                won = settlement.side is gamma_outcome
+                payout = settlement.shares * 1_000_000 if won else 0
+                lag_sec: int | None = None
+                unlock_at: int | None = None
+                if won:
+                    lag_sec = (
+                        settlement.settlement_lag_sec
+                        if settlement.settlement_lag_sec is not None
+                        else self.latency.settlement_lag_sec(window.window_id, asset)
+                    )
+                    unlock_at = window.t_end_ms + lag_sec * 1000
+                if previous_payout != payout:
+                    ledger.reconcile_settlement_payout(
+                        self.db,
+                        previous_payout_usdc=previous_payout,
+                        previous_redeemed=previous_redeemed,
+                        new_payout_usdc=payout,
+                        ts=ts_ms,
+                        ref_id=settlement.order_id,
+                    )
+                settlement.won = won
+                settlement.payout_usdc = payout
+                settlement.pnl_net_usdc = (
+                    payout - settlement.cost_basis_usdc - settlement.fee_usdc
+                )
+                settlement.unlock_at = unlock_at
+                settlement.settlement_lag_sec = lag_sec
+                settlement.redeemed_ts = None if won else settlement.closed_ts
+                settlement.gamma_outcome = gamma_outcome
+                settlement.gamma_verified = True
+                settlement.resolution_status = "reconciled"
+                self.db.save_settlement(settlement)
+                if won:
+                    newly_winning.append(settlement)
+            self.db.add_event(
+                "resolution_reconciled",
+                {
+                    "asset": asset,
+                    "window_id": window.window_id,
+                    "local_outcome": local_outcome.value if local_outcome else None,
+                    "gamma_outcome": gamma_outcome.value,
+                    "abs_log_move": str(move),
+                    "threshold": str(risk.RESOLUTION_SPOT_MOVE_LIMIT),
+                    "severity": "warning",
+                },
+                ts_ms,
+            )
+        for settlement in newly_winning:
+            if settlement.unlock_at is not None:
+                self._schedule(settlement.unlock_at, "redeem", settlement.order_id)
+        log.warning(
+            "resolution reconciled for %s %s: local=%s gamma=%s move=%s",
+            asset,
+            window.window_id,
+            local_outcome.value if local_outcome else None,
+            gamma_outcome.value,
+            move,
+        )
+        self._refresh_risk(ts_ms)
+        return True
 
     # -- feed reset / recovery -----------------------------------------------------
     def handle_pm_disconnect(self, ts_ms: int, asset: str | None = None) -> None:

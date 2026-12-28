@@ -18,6 +18,7 @@ from turbo_edge.config import PROJECT_ROOT, Settings
 from turbo_edge.db import init_db
 from turbo_edge.discovery import (
     GammaClient,
+    MalformedOutcomePrices,
     align_window_start,
     window_bounds,
     windows_ready_to_open,
@@ -205,7 +206,7 @@ async def _live_loop(engine: Engine, registry: TokenRegistry, gamma: GammaClient
             for window in engine.db.list_windows(limit=100):
                 if window.t_end_ms > now_ms:
                     continue
-                if window.resolution_status in {"mismatch", "verified"}:
+                if window.resolution_status in {"mismatch", "reconciled", "verified"}:
                     continue
                 try:
                     outcome = await asyncio.to_thread(
@@ -213,6 +214,19 @@ async def _live_loop(engine: Engine, registry: TokenRegistry, gamma: GammaClient
                         window.asset,
                         window.t_start,
                     )
+                except MalformedOutcomePrices as exc:
+                    engine.db.add_event(
+                        "gamma_resolution_error",
+                        {
+                            "asset": window.asset,
+                            "window_id": window.window_id,
+                            "error": str(exc),
+                            "malformed": True,
+                        },
+                        now_ms,
+                    )
+                    engine.verify_gamma(window.asset, window.window_id, None, now_ms)
+                    continue
                 except Exception as exc:  # noqa: BLE001 - verification remains incomplete and retried
                     engine.db.add_event(
                         "gamma_resolution_error",

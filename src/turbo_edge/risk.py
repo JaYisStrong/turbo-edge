@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 
 from turbo_edge.domain import RiskState, Strategy
 
@@ -22,10 +23,47 @@ LOSS_STREAK_LIMIT = 4
 COOLDOWN_MS = 900_000
 STREAK_FADE_COOLDOWN_MS = 2_700_000
 RISK_KILLSWITCH = "daily_drawdown"
+RESOLUTION_MISMATCH = "resolution_mismatch"
+RESOLUTION_SPOT_MOVE_LIMIT = Decimal("0.0025")
 
 
 def utc_day(ts_ms: int) -> str:
     return datetime.fromtimestamp(ts_ms / 1000, tz=UTC).strftime("%Y-%m-%d")
+
+
+def abs_log_move(open_strike: Decimal, close_price: Decimal) -> Decimal:
+    """Return |ln(close / open)|, or +Infinity when prices are unusable."""
+    if (
+        not open_strike.is_finite()
+        or not close_price.is_finite()
+        or open_strike <= 0
+        or close_price <= 0
+    ):
+        return Decimal("Infinity")
+    try:
+        return abs((close_price / open_strike).ln())
+    except (InvalidOperation, ValueError, ZeroDivisionError):
+        return Decimal("Infinity")
+
+
+def resolution_mismatch_requires_latch(
+    open_strike: Decimal | None, close_price: Decimal | None
+) -> bool:
+    """Latch only on missing/invalid prices or a move above the spot-move limit."""
+    if open_strike is None or close_price is None:
+        return True
+    return abs_log_move(open_strike, close_price) > RESOLUTION_SPOT_MOVE_LIMIT
+
+
+def latch_resolution_mismatch(state: RiskState, ts_ms: int) -> RiskState:
+    """Latch the kill-switch with the resolution-mismatch reason."""
+    return replace(
+        state,
+        killswitch_halted=True,
+        killswitch_reason=RESOLUTION_MISMATCH,
+        killswitch_ts=ts_ms,
+        updated_ts=ts_ms,
+    )
 
 
 def new_risk_state(ts_ms: int, anchor_equity_usdc: int) -> RiskState:

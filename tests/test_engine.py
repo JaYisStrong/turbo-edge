@@ -384,10 +384,10 @@ def test_recovery_cancels_phantom_working_order(tmp_path):
     db.close()
 
 
-def test_gamma_mismatch_latches_killswitch_without_ledger_mutation(tmp_path):
+def test_gamma_boundary_mismatch_reconciles_to_gamma_without_killswitch(tmp_path):
     db, engine = setup_engine(tmp_path)
     seed_history(engine)
-    w, ts = signal_fair(engine)
+    w, _ts = signal_fair(engine)
     o = db.list_orders()[0]
     engine.advance_to(o.arrival_ts)
     engine.on_book(
@@ -396,23 +396,155 @@ def test_gamma_mismatch_latches_killswitch_without_ledger_mutation(tmp_path):
     settle_at_close(engine, w, Decimal("90180"))
     settlement = db.get_settlement(o.order_id)
     assert settlement is not None and settlement.won is True
-    bal_before = db.get_balance()
+    assert db.get_balance().pending_redemption_usdc == 5_000_000
     ok = engine.verify_gamma("BTC", w.window_id, Side.DOWN, w.t_end_ms + 10_000)
+    assert ok is True
+    risk_state = db.get_risk_state()
+    assert risk_state.killswitch_halted is False
+    assert risk_state.killswitch_reason is None
+    settlement = db.get_settlement(o.order_id)
+    assert settlement is not None
+    assert settlement.gamma_outcome is Side.DOWN
+    assert settlement.gamma_verified is True
+    assert settlement.resolution_status == "reconciled"
+    assert settlement.won is False
+    assert settlement.payout_usdc == 0
+    assert settlement.pnl_net_usdc == -2_950_000
+    assert settlement.unlock_at is None
+    assert settlement.redeemed_ts == settlement.closed_ts
+    window = db.get_window(w.window_id)
+    assert window is not None
+    assert window.outcome is Side.DOWN
+    assert window.gamma_outcome is Side.DOWN
+    assert window.resolution_status == "reconciled"
+    bal = db.get_balance()
+    assert bal.available_usdc == 37_050_000
+    assert bal.pending_redemption_usdc == 0
+    assert bal.total_equity_usdc == 37_050_000
+    assert db.reconcile() == []
+    events = db.list_events(limit=20)
+    reconciled = next(e for e in events if e["kind"] == "resolution_reconciled")
+    assert reconciled["payload"]["asset"] == "BTC"
+    assert reconciled["payload"]["window_id"] == w.window_id
+    assert reconciled["payload"]["local_outcome"] == "Up"
+    assert reconciled["payload"]["gamma_outcome"] == "Down"
+    assert reconciled["payload"]["severity"] == "warning"
+    assert not any(e["kind"] == "resolution_mismatch" for e in events)
+    db.close()
+
+
+def test_gamma_boundary_mismatch_reconciles_provisional_loss_to_win_and_redeems(tmp_path):
+    db, engine = setup_engine(tmp_path)
+    seed_history(engine)
+    w, _ts = signal_fair(engine)
+    o = db.list_orders()[0]
+    engine.advance_to(o.arrival_ts)
+    engine.on_book(
+        "BTC", Side.UP, o.arrival_ts + 500, {Decimal("0.57"): 100}, {Decimal("0.59"): 100}
+    )
+    settle_at_close(engine, w, Decimal("89900"))
+    settlement = db.get_settlement(o.order_id)
+    assert settlement is not None and settlement.won is False
+    assert settlement.payout_usdc == 0
+    assert db.get_balance().total_equity_usdc == 37_050_000
+    assert engine.verify_gamma("BTC", w.window_id, Side.UP, w.t_end_ms + 10_000) is True
+    settlement = db.get_settlement(o.order_id)
+    assert settlement is not None
+    assert settlement.won is True
+    assert settlement.payout_usdc == 5_000_000
+    assert settlement.pnl_net_usdc == 2_050_000
+    assert settlement.unlock_at is not None
+    assert settlement.redeemed_ts is None
+    assert settlement.gamma_outcome is Side.UP
+    assert settlement.gamma_verified is True
+    assert settlement.resolution_status == "reconciled"
+    bal = db.get_balance()
+    assert bal.pending_redemption_usdc == 5_000_000
+    assert bal.total_equity_usdc == 42_050_000
+    assert db.reconcile() == []
+    engine.advance_to(settlement.unlock_at)
+    redeemed = db.get_settlement(o.order_id)
+    assert redeemed is not None and redeemed.redeemed_ts == redeemed.unlock_at
+    bal = db.get_balance()
+    assert bal.pending_redemption_usdc == 0
+    assert bal.available_usdc == 42_050_000
+    assert db.reconcile() == []
+    db.close()
+
+
+def test_gamma_mismatch_beyond_threshold_latches_killswitch_without_ledger_mutation(tmp_path):
+    db, engine = setup_engine(tmp_path)
+    seed_history(engine)
+    w, _ts = signal_fair(engine)
+    o = db.list_orders()[0]
+    engine.advance_to(o.arrival_ts)
+    engine.on_book(
+        "BTC", Side.UP, o.arrival_ts + 500, {Decimal("0.57"): 100}, {Decimal("0.59"): 100}
+    )
+    settle_at_close(engine, w, Decimal("90500"))
+    bal_before = db.get_balance()
+    ts = w.t_end_ms + 10_000
+    ok = engine.verify_gamma("BTC", w.window_id, Side.DOWN, ts)
+    assert ok is False
+    risk_state = db.get_risk_state()
+    assert risk_state.killswitch_halted is True
+    assert risk_state.killswitch_reason == "resolution_mismatch"
+    assert risk_state.killswitch_ts == ts
+    settlement = db.get_settlement(o.order_id)
+    assert settlement is not None
+    assert settlement.gamma_outcome is Side.DOWN
+    assert settlement.gamma_verified is False
+    assert settlement.resolution_status == "mismatch"
+    assert settlement.won is True
+    window = db.get_window(w.window_id)
+    assert window is not None
+    assert window.outcome is Side.UP
+    assert window.gamma_outcome is Side.DOWN
+    assert window.resolution_status == "mismatch"
+    assert db.get_balance() == bal_before
+    assert db.reconcile() == []
+    events = db.list_events(limit=20)
+    mismatch = next(e for e in events if e["kind"] == "resolution_mismatch")
+    assert mismatch["payload"]["reason"] == "spot_move_exceeds_threshold"
+    assert "abs_log_move" in mismatch["payload"]
+    assert not any(e["kind"] == "resolution_reconciled" for e in events)
+    db.close()
+
+
+def test_gamma_malformed_outcome_latches_killswitch_without_ledger_mutation(tmp_path):
+    db, engine = setup_engine(tmp_path)
+    seed_history(engine)
+    w, _ts = signal_fair(engine)
+    o = db.list_orders()[0]
+    engine.advance_to(o.arrival_ts)
+    engine.on_book(
+        "BTC", Side.UP, o.arrival_ts + 500, {Decimal("0.57"): 100}, {Decimal("0.59"): 100}
+    )
+    settle_at_close(engine, w, Decimal("90180"))
+    bal_before = db.get_balance()
+    ts = w.t_end_ms + 10_000
+    ok = engine.verify_gamma("BTC", w.window_id, None, ts)
     assert ok is False
     risk_state = db.get_risk_state()
     assert risk_state.killswitch_halted is True
     assert risk_state.killswitch_reason == "resolution_mismatch"
     settlement = db.get_settlement(o.order_id)
     assert settlement is not None
-    assert settlement.gamma_outcome is Side.DOWN
+    assert settlement.gamma_outcome is None
     assert settlement.gamma_verified is False
     assert settlement.resolution_status == "mismatch"
+    assert settlement.won is True
     window = db.get_window(w.window_id)
     assert window is not None
-    assert window.gamma_outcome is Side.DOWN
+    assert window.gamma_outcome is None
     assert window.resolution_status == "mismatch"
     assert db.get_balance() == bal_before
     assert db.reconcile() == []
+    events = db.list_events(limit=20)
+    mismatch = next(e for e in events if e["kind"] == "resolution_mismatch")
+    assert mismatch["payload"]["reason"] == "malformed_outcome_prices"
+    assert mismatch["payload"]["gamma_outcome"] is None
+    assert not any(e["kind"] == "resolution_reconciled" for e in events)
     db.close()
 
 

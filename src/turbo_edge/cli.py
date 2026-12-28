@@ -28,6 +28,8 @@ from turbo_edge.config import (
 from turbo_edge.db import Database, init_db
 from turbo_edge.money import format_usdc
 
+DEFAULT_RESET_REASON = "manual reset"
+
 
 class CliError(RuntimeError):
     """Expected user-facing CLI failure (exit code 2)."""
@@ -62,7 +64,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     reset_parser = sub.add_parser("reset-killswitch", help="Audited manual kill-switch reset")
     reset_parser.add_argument("--db", default=None, help="SQLite DB path")
-    reset_parser.add_argument("--reason", required=True, help="Audit reason for the reset")
+    reset_parser.add_argument(
+        "--reason",
+        default=DEFAULT_RESET_REASON,
+        help=f"Audit reason for the reset (default: {DEFAULT_RESET_REASON!r})",
+    )
 
     report_parser = sub.add_parser("report", help="Read-only metrics report")
     report_parser.add_argument("--db", default=None, help="SQLite DB path")
@@ -83,13 +89,13 @@ def _settings_for(args: argparse.Namespace, *, require_explicit_db: bool = False
 
 def reset_killswitch(
     db_path: str | os.PathLike[str],
-    reason: str,
+    reason: str = DEFAULT_RESET_REASON,
     *,
     now_ms: int | None = None,
     reset_id: str | None = None,
 ) -> dict[str, Any]:
     """Clear the latch in one transaction, re-anchor to current equity, and audit it."""
-    cleaned_reason = reason.strip()
+    cleaned_reason = (reason or "").strip()
     if not cleaned_reason:
         raise CliError("--reason must not be empty")
     path = Path(db_path).expanduser()

@@ -8,9 +8,11 @@ import turbo_edge.feeds_binance as feeds_binance
 from turbo_edge.discovery import (
     DiscoveryError,
     GammaClient,
+    MalformedOutcomePrices,
     desired_windows,
     outcome_prices_to_side,
     parse_gamma_event,
+    parse_outcome_prices,
     window_from_gamma,
     windows_ready_to_open,
 )
@@ -108,6 +110,27 @@ def test_gamma_client_backoff_404_then_success():
     assert len(http.calls) == 3
 
 
+def test_parse_outcome_prices_validates_and_detects_malformed():
+    assert parse_outcome_prices(["1", "0"]) is Side.UP
+    assert parse_outcome_prices('["0", "1"]') is Side.DOWN
+    assert parse_outcome_prices(["0.999", "0.001"]) is Side.UP
+    assert parse_outcome_prices(["0.5", "0.5"]) is None
+    assert parse_outcome_prices(["0.6", "0.4"]) is None
+    for bad in (
+        None,
+        "not json",
+        "{\"a\": 1}",
+        ["1"],
+        ["1", "0", "0"],
+        ["not-a-number", "0"],
+        ["1.2", "-0.2"],
+        ["0.5", "0.2"],
+        [True, False],
+    ):
+        with pytest.raises(MalformedOutcomePrices):
+            parse_outcome_prices(bad)
+
+
 def test_gamma_fetch_outcome_and_unresolved_values():
     payload = sample_gamma()
     payload["markets"][0]["outcomePrices"] = "[\"1\",\"0\"]"
@@ -118,6 +141,23 @@ def test_gamma_fetch_outcome_and_unresolved_values():
     ambiguous["markets"][0]["outcomePrices"] = "[\"0.5\",\"0.5\"]"
     client = GammaClient(FakeHttp([FakeResp(200, ambiguous)]), sleep=lambda _: None)
     assert client.fetch_outcome("BTC", 1_700_000_100) is None
+
+    corrupt = sample_gamma()
+    corrupt["markets"][0]["outcomePrices"] = "not json"
+    client = GammaClient(FakeHttp([FakeResp(200, corrupt)]), sleep=lambda _: None)
+    with pytest.raises(MalformedOutcomePrices):
+        client.fetch_outcome("BTC", 1_700_000_100)
+
+    missing_prices = sample_gamma()
+    client = GammaClient(FakeHttp([FakeResp(200, missing_prices)]), sleep=lambda _: None)
+    with pytest.raises(MalformedOutcomePrices):
+        client.fetch_outcome("BTC", 1_700_000_100)
+
+    empty = sample_gamma()
+    empty["markets"] = []
+    client = GammaClient(FakeHttp([FakeResp(200, empty)]), sleep=lambda _: None)
+    with pytest.raises(MalformedOutcomePrices):
+        client.fetch_outcome("BTC", 1_700_000_100)
 
 
 def test_gamma_client_fails_closed_after_retries():

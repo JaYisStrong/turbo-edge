@@ -136,6 +136,48 @@ def settle_position(
     return after
 
 
+def reconcile_settlement_payout(
+    db: Database,
+    *,
+    previous_payout_usdc: int,
+    previous_redeemed: bool,
+    new_payout_usdc: int,
+    ts: int,
+    ref_id: str,
+) -> Balance:
+    """Replace a provisional settlement payout after Gamma reconciliation.
+
+    Removes the previous payout from pending (or available if already redeemed) and
+    credits the corrected payout to pending redemption.
+    """
+    if previous_payout_usdc < 0:
+        raise LedgerError("previous payout cannot be negative")
+    if new_payout_usdc < 0:
+        raise LedgerError("payout cannot be negative")
+    before = db.get_balance()
+    available = before.available_usdc
+    pending = before.pending_redemption_usdc
+    if previous_payout_usdc > 0:
+        if previous_redeemed:
+            if available < previous_payout_usdc:
+                raise LedgerError(
+                    f"available underflow at reconciliation: need {previous_payout_usdc}, "
+                    f"available {available}"
+                )
+            available -= previous_payout_usdc
+        else:
+            if pending < previous_payout_usdc:
+                raise LedgerError(
+                    f"pending underflow at reconciliation: need {previous_payout_usdc}, "
+                    f"pending {pending}"
+                )
+            pending -= previous_payout_usdc
+    pending += new_payout_usdc
+    after = Balance(available, before.reserved_usdc, before.locked_open_usdc, pending)
+    db.append_ledger(after, ts=ts, reason="resolution_reconcile", ref_id=ref_id)
+    return after
+
+
 def redeem_payout(
     db: Database,
     *,

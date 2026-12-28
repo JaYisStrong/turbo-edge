@@ -501,7 +501,12 @@ class Database:
                 gamma_outcome, gamma_verified, resolution_status
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(order_id) DO UPDATE SET
+                won = excluded.won,
+                payout_usdc = excluded.payout_usdc,
+                pnl_net = excluded.pnl_net,
+                unlock_at = excluded.unlock_at,
                 redeemed_ts = excluded.redeemed_ts,
+                settlement_lag_sec = excluded.settlement_lag_sec,
                 gamma_outcome = excluded.gamma_outcome,
                 gamma_verified = excluded.gamma_verified,
                 resolution_status = excluded.resolution_status

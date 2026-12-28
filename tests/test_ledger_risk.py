@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 
 from turbo_edge import ledger, risk
@@ -145,6 +147,120 @@ def test_ledger_underflow_validation(database):
         ledger.fill_funds(
             database, order_cost_usdc=0, principal_usdc=1, fee_usdc=0, ts=1, ref_id="z"
         )
+
+
+def test_resolution_mismatch_threshold_and_malformed_prices():
+    open_price = Decimal("90000")
+    assert not risk.resolution_mismatch_requires_latch(open_price, Decimal("90180"))
+    assert not risk.resolution_mismatch_requires_latch(open_price, Decimal("90225"))
+    assert risk.resolution_mismatch_requires_latch(open_price, Decimal("90240"))
+    assert risk.resolution_mismatch_requires_latch(None, Decimal("90000"))
+    assert risk.resolution_mismatch_requires_latch(open_price, None)
+    assert risk.resolution_mismatch_requires_latch(Decimal("0"), Decimal("90000"))
+    assert risk.abs_log_move(Decimal("-1"), Decimal("1")) == Decimal("Infinity")
+
+    state = risk.new_risk_state(0, 40_000_000)
+    latched = risk.latch_resolution_mismatch(state, 1234)
+    assert latched.killswitch_halted
+    assert latched.killswitch_reason == risk.RESOLUTION_MISMATCH
+    assert latched.killswitch_ts == 1234
+    assert latched.updated_ts == 1234
+
+
+def test_reconcile_settlement_payout_adjusts_pending_and_available():
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = init_db(Path(tmp) / "reconcile.db", starting_equity_usdc=40_000_000, now_ms=1)
+        try:
+            # Provisional win (payout booked to pending) reconciled to a loss.
+            ledger.reserve_funds(db, 3_000_000, ts=1, ref_id="w")
+            ledger.fill_funds(
+                db, order_cost_usdc=3_000_000, principal_usdc=3_000_000, fee_usdc=0,
+                ts=2, ref_id="w",
+            )
+            ledger.settle_position(
+                db, principal_usdc=3_000_000, payout_usdc=5_000_000, ts=3, ref_id="w"
+            )
+            ledger.reconcile_settlement_payout(
+                db,
+                previous_payout_usdc=5_000_000,
+                previous_redeemed=False,
+                new_payout_usdc=0,
+                ts=4,
+                ref_id="w",
+            )
+            assert db.get_balance() == Balance(37_000_000, 0, 0, 0)
+
+            # Provisional loss reconciled to a win after the old payout was already redeemed.
+            ledger.reserve_funds(db, 3_000_000, ts=5, ref_id="w2")
+            ledger.fill_funds(
+                db, order_cost_usdc=3_000_000, principal_usdc=3_000_000, fee_usdc=0,
+                ts=6, ref_id="w2",
+            )
+            ledger.settle_position(
+                db, principal_usdc=3_000_000, payout_usdc=0, ts=7, ref_id="w2"
+            )
+            ledger.reconcile_settlement_payout(
+                db,
+                previous_payout_usdc=0,
+                previous_redeemed=False,
+                new_payout_usdc=5_000_000,
+                ts=8,
+                ref_id="w2",
+            )
+            assert db.get_balance() == Balance(34_000_000, 0, 0, 5_000_000)
+            ledger.redeem_payout(db, payout_usdc=5_000_000, ts=9, ref_id="w2")
+            assert db.get_balance() == Balance(39_000_000, 0, 0, 0)
+            ledger.reconcile_settlement_payout(
+                db,
+                previous_payout_usdc=5_000_000,
+                previous_redeemed=True,
+                new_payout_usdc=0,
+                ts=10,
+                ref_id="w2",
+            )
+            assert db.get_balance() == Balance(34_000_000, 0, 0, 0)
+            assert db.reconcile() == []
+            with pytest.raises(LedgerError):
+                ledger.reconcile_settlement_payout(
+                    db,
+                    previous_payout_usdc=-1,
+                    previous_redeemed=False,
+                    new_payout_usdc=0,
+                    ts=11,
+                    ref_id="bad",
+                )
+            with pytest.raises(LedgerError):
+                ledger.reconcile_settlement_payout(
+                    db,
+                    previous_payout_usdc=0,
+                    previous_redeemed=False,
+                    new_payout_usdc=-1,
+                    ts=11,
+                    ref_id="bad",
+                )
+            with pytest.raises(LedgerError, match="available underflow"):
+                ledger.reconcile_settlement_payout(
+                    db,
+                    previous_payout_usdc=100_000_000,
+                    previous_redeemed=True,
+                    new_payout_usdc=0,
+                    ts=11,
+                    ref_id="bad",
+                )
+            with pytest.raises(LedgerError, match="pending underflow"):
+                ledger.reconcile_settlement_payout(
+                    db,
+                    previous_payout_usdc=1_000_000,
+                    previous_redeemed=False,
+                    new_payout_usdc=0,
+                    ts=11,
+                    ref_id="bad",
+                )
+        finally:
+            db.close()
 
 
 def test_utc_day_rolls_at_midnight_utc():
