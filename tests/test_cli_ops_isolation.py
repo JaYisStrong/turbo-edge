@@ -31,6 +31,8 @@ def test_init_db_report_reset_and_replay_cli(tmp_path):
     assert code == 0, err
     payload = json.loads(out)
     assert payload["paper_mode"] is True
+    assert payload["schema_version"] == "2"
+    assert payload["journal_mode"].lower() == "wal"
     assert payload["total_equity_usdc"] == 40_000_000
 
     # report json
@@ -39,6 +41,18 @@ def test_init_db_report_reset_and_replay_cli(tmp_path):
     report = json.loads(out)
     assert report["settled_24h"] == 0
     assert report["mode"] == "paper"
+    assert set(report["pnl_by_strategy_24h"]) == {"streak_fade", "fair_value_maker", "window_lock"}
+    assert report["pace"]["boost_active"] is True
+    assert report["pace"]["fresh_bootstrap"] is True
+    assert report["pace"]["target_trades_per_hour"] == 13.5
+
+    # human-readable report includes strategy breakdown and pace controller
+    code, out, err = run_cli("report", "--db", str(db), "--since-hours", "24")
+    assert code == 0, err
+    assert "pace controller: BOOST" in out
+    assert "fair_value_maker" in out
+    assert "streak_fade" in out
+    assert "window_lock" in out
 
     # reset-killswitch
     # force latch first
@@ -47,6 +61,7 @@ def test_init_db_report_reset_and_replay_cli(tmp_path):
     st.killswitch_halted = True
     st.killswitch_reason = "daily_drawdown"
     st.day_anchor_equity_usdc = 40_000_000
+    st.streak_cooldowns = {"BTC": 9_999}
     st.updated_ts = 1
     d.save_risk_state(st)
     d.close()
@@ -56,6 +71,9 @@ def test_init_db_report_reset_and_replay_cli(tmp_path):
     assert reset["killswitch_halted"] is False
     assert reset["previous_killswitch_halted"] is True
     assert reset["reason"] == "manual review"
+    d = init_db(db, starting_equity_usdc=40_000_000, now_ms=1)
+    assert d.get_risk_state().streak_cooldowns == {"BTC": 9_999}
+    d.close()
 
     # replay requires simulation db / refuses production path
     code, out, err = run_cli("run", "--replay", str(FIXTURE), "--seed", "42")
@@ -67,7 +85,7 @@ def test_init_db_report_reset_and_replay_cli(tmp_path):
     assert code == 0, err
     result = json.loads(out)
     assert result["windows"] == 480
-    assert result["settled_24h"] == 360
+    assert result["settled_24h"] == 398
     assert result["reconcile_errors"] == []
 
 

@@ -20,7 +20,9 @@ from turbo_edge.discovery import (
     GammaClient,
     align_window_start,
     window_bounds,
+    windows_ready_to_open,
 )
+from turbo_edge.domain import Window
 from turbo_edge.engine import Engine
 from turbo_edge.feeds_binance import BinanceFeed
 from turbo_edge.feeds_polymarket import PolymarketFeed, TokenRegistry
@@ -117,7 +119,7 @@ def _configure_logging(log_dir: Path) -> None:  # pragma: no cover
 
 async def _live_loop(engine: Engine, registry: TokenRegistry, gamma: GammaClient, settings: Settings) -> None:  # pragma: no cover
     _ = settings
-    known: dict[str, object] = {}
+    known: dict[str, Window] = {}
     opened: set[str] = set()
     discovered_errors: set[tuple[str, int]] = set()
     subscribed: set[str] = set()
@@ -154,9 +156,11 @@ async def _live_loop(engine: Engine, registry: TokenRegistry, gamma: GammaClient
                     {"asset": asset, "window_id": window.window_id, "t_start": start},
                     now_ms,
                 )
-                if start * 1000 <= now_ms < window.t_end_ms and window.window_id not in opened:
-                    engine.open_window(window, now_ms)
-                    opened.add(window.window_id)
+
+        activation_ms = int(time.time() * 1000)
+        for window in windows_ready_to_open(known.values(), activation_ms, opened):
+            engine.open_window(window, activation_ms)
+            opened.add(window.window_id)
 
     binance = BinanceFeed(
         on_spot=engine.on_spot,

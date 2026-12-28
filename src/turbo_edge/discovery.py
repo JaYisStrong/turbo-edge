@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -53,6 +53,18 @@ def desired_windows(now_sec: int) -> list[tuple[int, int]]:
     """
     current, _ = window_bounds(now_sec)
     return [(current, now_sec), (current + WINDOW_SECONDS, current + WINDOW_SECONDS - PREFETCH_SECONDS)]
+
+
+def windows_ready_to_open(
+    windows: Iterable[Window], now_ms: int, opened: set[str]
+) -> list[Window]:
+    """Return discovered windows that are active now and have not been opened yet."""
+    return [
+        window
+        for window in windows
+        if window.window_id not in opened
+        and window.t_start * 1000 <= now_ms < window.t_end * 1000
+    ]
 
 
 def to_prefetch(now_sec: int) -> list[str]:

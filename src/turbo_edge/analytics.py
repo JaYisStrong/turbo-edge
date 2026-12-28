@@ -8,21 +8,28 @@ from pathlib import Path
 from typing import Any
 
 from turbo_edge.db import Database
-from turbo_edge.domain import Phase
+from turbo_edge.domain import Strategy
 from turbo_edge.money import ASSETS
+from turbo_edge.strategy import (
+    PACE_FRESH_MIN_SETTLEMENTS,
+    PACE_FRESH_MS,
+    PACE_TARGET_TRADES_PER_HOUR,
+    compute_pace_boost,
+    pace_trades_per_hour,
+)
 
 TRAILING_MS = 86_400_000
 TARGET_SETTLED_24H = 300
-TARGET_TRADES_PER_HOUR = 12.5
+TARGET_TRADES_PER_HOUR = 13.5
 TARGET_WINDOWS_24H = 480
 CASH_LAG_REASONS = ("insufficient_settled_cash", "insufficient_settled_cash_at_arrival")
 HEARTBEAT_OFFLINE_MS = 10_000
-PHASES = tuple(phase.value for phase in Phase)
+STRATEGIES = tuple(strategy.value for strategy in Strategy)
 
 
-def _phase_defaults() -> dict[str, dict[str, float | int]]:
+def _strategy_defaults() -> dict[str, dict[str, float | int]]:
     return {
-        phase: {
+        strategy: {
             "trades": 0,
             "wins": 0,
             "win_rate": 0.0,
@@ -31,14 +38,14 @@ def _phase_defaults() -> dict[str, dict[str, float | int]]:
             "cost_basis_usdc": 0,
             "pnl_net_usdc": 0,
         }
-        for phase in PHASES
+        for strategy in STRATEGIES
     }
 
 
-def _pnl_by_phase(
+def _pnl_by_strategy(
     conn: Any, *, since: int | None, now_ms: int | None
 ) -> dict[str, dict[str, float | int]]:
-    result = _phase_defaults()
+    result = _strategy_defaults()
     clauses: list[str] = []
     params: list[Any] = []
     if since is not None:
@@ -50,7 +57,7 @@ def _pnl_by_phase(
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     rows = conn.execute(
         f"""
-        SELECT phase,
+        SELECT strategy,
                COUNT(*) AS trades,
                COALESCE(SUM(won), 0) AS wins,
                COALESCE(SUM(fee_usdc), 0) AS fees_usdc,
@@ -58,15 +65,15 @@ def _pnl_by_phase(
                COALESCE(SUM(cost_basis_usdc), 0) AS cost_basis_usdc,
                COALESCE(SUM(pnl_net), 0) AS pnl_net_usdc
         FROM settlements{where}
-        GROUP BY phase
+        GROUP BY strategy
         """,
         tuple(params),
     ).fetchall()
     for row in rows:
-        phase = row["phase"]
+        strategy = row["strategy"]
         trades = int(row["trades"])
         wins = int(row["wins"])
-        result[phase] = {
+        result[strategy] = {
             "trades": trades,
             "wins": wins,
             "win_rate": (wins / trades) if trades else 0.0,
@@ -82,15 +89,17 @@ def _cash_lag(conn: Any, since: int, now_ms: int) -> dict[str, Any]:
     in_clause = ",".join("?" for _ in CASH_LAG_REASONS)
     rows = conn.execute(
         f"""
-        SELECT phase, asset, COUNT(*) AS count, COALESCE(SUM(order_cost_usdc), 0) AS notional
+        SELECT strategy, asset, COUNT(*) AS count, COALESCE(SUM(order_cost_usdc), 0) AS notional
         FROM orders
         WHERE status = 'REJECTED' AND reject_reason IN ({in_clause})
           AND signal_ts > ? AND signal_ts <= ?
-        GROUP BY phase, asset
+        GROUP BY strategy, asset
         """,
         (*CASH_LAG_REASONS, since, now_ms),
     ).fetchall()
-    by_phase = {phase: {"count": 0, "blocked_notional_usdc": 0} for phase in PHASES}
+    by_strategy = {
+        strategy: {"count": 0, "blocked_notional_usdc": 0} for strategy in STRATEGIES
+    }
     by_asset = {asset: {"count": 0, "blocked_notional_usdc": 0} for asset in ASSETS}
     total_count = 0
     total_notional = 0
@@ -99,16 +108,16 @@ def _cash_lag(conn: Any, since: int, now_ms: int) -> dict[str, Any]:
         notional = int(row["notional"])
         total_count += count
         total_notional += notional
-        if row["phase"] in by_phase:
-            by_phase[row["phase"]]["count"] += count
-            by_phase[row["phase"]]["blocked_notional_usdc"] += notional
+        if row["strategy"] in by_strategy:
+            by_strategy[row["strategy"]]["count"] += count
+            by_strategy[row["strategy"]]["blocked_notional_usdc"] += notional
         if row["asset"] in by_asset:
             by_asset[row["asset"]]["count"] += count
             by_asset[row["asset"]]["blocked_notional_usdc"] += notional
     return {
         "count": total_count,
         "blocked_notional_usdc": total_notional,
-        "by_phase": by_phase,
+        "by_strategy": by_strategy,
         "by_asset": by_asset,
     }
 
@@ -165,7 +174,8 @@ def _order_dict(order: Any) -> dict[str, Any]:
         "order_id": order.order_id,
         "window_id": order.window_id,
         "asset": order.asset,
-        "phase": order.phase.value,
+        "stage": order.stage.value,
+        "strategy": order.strategy.value,
         "side": order.side.value,
         "intent_role": order.intent_role.value,
         "role": order.role.value if order.role else None,
@@ -193,7 +203,8 @@ def _settlement_dict(settlement: Any) -> dict[str, Any]:
         "order_id": settlement.order_id,
         "window_id": settlement.window_id,
         "asset": settlement.asset,
-        "phase": settlement.phase.value,
+        "stage": settlement.stage.value,
+        "strategy": settlement.strategy.value,
         "side": settlement.side.value,
         "shares": settlement.shares,
         "cost_basis_usdc": settlement.cost_basis_usdc,
@@ -245,8 +256,29 @@ def compute_metrics(
         target_progress = settled_in_window / TARGET_SETTLED_24H
         conversion = distinct_windows / TARGET_WINDOWS_24H
         cash_lag = _cash_lag(conn, since, now)
-        pnl_24h = _pnl_by_phase(conn, since=since, now_ms=now)
-        pnl_all = _pnl_by_phase(conn, since=None, now_ms=None)
+        pnl_24h = _pnl_by_strategy(conn, since=since, now_ms=now)
+        pnl_all = _pnl_by_strategy(conn, since=None, now_ms=None)
+        initialized_ts = db.get_initialized_ts()
+        if initialized_ts is None:
+            initialized_ts = now
+        pace_total, pace_trailing = db.pace_counts(now)
+        pace_boost = compute_pace_boost(
+            initialized_ts=initialized_ts,
+            now_ms=now,
+            total_settlements=pace_total,
+            trailing_settlements=pace_trailing,
+        )
+        pace_status = {
+            "boost_active": pace_boost,
+            "initialized_ts": initialized_ts,
+            "trailing_3h_settled": pace_trailing,
+            "trailing_trades_per_hour": pace_trades_per_hour(pace_trailing),
+            "target_trades_per_hour": PACE_TARGET_TRADES_PER_HOUR,
+            "fresh_bootstrap": (
+                now - initialized_ts < PACE_FRESH_MS
+                or pace_total < PACE_FRESH_MIN_SETTLEMENTS
+            ),
+        }
         ledger_rows = [
             {
                 "seq": int(row["seq"]),
@@ -301,6 +333,7 @@ def compute_metrics(
                 "cooldown_remaining_ms": max(0, risk_state.cooldown_until - now),
                 "cooldown_active": now < risk_state.cooldown_until,
                 "last_settlement_ts": risk_state.last_settlement_ts,
+                "streak_cooldowns": dict(risk_state.streak_cooldowns),
             },
             **heartbeat,
             "settled_24h": settled_in_window,
@@ -313,8 +346,9 @@ def compute_metrics(
             "distinct_settled_windows_24h": distinct_windows,
             "window_conversion_24h": conversion,
             "cash_lag": cash_lag,
-            "pnl_by_phase_24h": pnl_24h,
-            "pnl_by_phase_all_time": pnl_all,
+            "pace": pace_status,
+            "pnl_by_strategy_24h": pnl_24h,
+            "pnl_by_strategy_all_time": pnl_all,
             "recent_orders": [_order_dict(order) for order in recent_orders],
             "working_orders": [_order_dict(order) for order in working_orders],
             "open_positions": [_order_dict(order) for order in open_orders],

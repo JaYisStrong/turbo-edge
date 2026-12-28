@@ -63,7 +63,7 @@ def test_latency_model_is_seeded_deterministic_and_quantiles_reasonable():
     m2 = LatencyModel(42)
     assert m1.submit_ms("o1") == m2.submit_ms("o1")
     assert m1.cancel_ms("o1", "timeout") == m2.cancel_ms("o1", "timeout")
-    assert m1.cancel_ms("o1", "retrace_45pct") != m1.cancel_ms("o1", "timeout")
+    assert m1.cancel_ms("o1", "feed_reset") != m1.cancel_ms("o1", "timeout")
     assert m1.settlement_lag_sec("w", "BTC") == m2.settlement_lag_sec("w", "BTC")
     assert 60 <= m1.settlement_lag_sec("w", "BTC") <= 150
     assert derive_seed(42, "a", "b") == derive_seed(42, "a", "b")

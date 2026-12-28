@@ -2,19 +2,18 @@
 
 from decimal import Decimal
 
-import pytest
-
-from turbo_edge.domain import Order, OrderStatus, Phase, Role, Side
+from turbo_edge.domain import Order, OrderStatus, Role, Side, Stage, Strategy
 from turbo_edge.money import MICRO
 from turbo_edge.orderbook import OrderBook, favored_side
 
 
 def _order(*, shares: int = 5, limit: str = "0.59") -> Order:
     return Order(
-        order_id="ord:test:early_impulse",
+        order_id="ord:test:fair_value_maker",
         window_id="test",
         asset="BTC",
-        phase=Phase.EARLY_IMPULSE,
+        stage=Stage.STAGE_EARLY,
+        strategy=Strategy.FAIR_VALUE_MAKER,
         side=Side.UP,
         intent_role=Role.MAKER,
         limit_price=Decimal(limit),
@@ -69,22 +68,6 @@ def test_minimum_order_size_contract():
     from turbo_edge.execution import MIN_SHARES
 
     assert MIN_SHARES == 5
-
-
-@pytest.mark.parametrize(
-    ("side", "extreme", "mid", "fraction"),
-    [
-        (Side.UP, Decimal("101"), Decimal("100.55"), Decimal("0.45")),
-        (Side.UP, Decimal("101"), Decimal("100.54"), Decimal("0.46")),
-        (Side.DOWN, Decimal("99"), Decimal("99.45"), Decimal("0.45")),
-        (Side.DOWN, Decimal("99"), Decimal("99.46"), Decimal("0.46")),
-    ],
-)
-def test_retrace_fraction_matches_phase_a_formula(side, extreme, mid, fraction):
-    from turbo_edge.execution import retrace_fraction
-
-    s0 = Decimal("100")
-    assert retrace_fraction(side, s0, extreme, mid) == pytest.approx(fraction, abs=Decimal("0.0001"))
 
 
 def test_orderbook_empty_state_and_clear():

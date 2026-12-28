@@ -21,17 +21,30 @@ class Side(StrEnum):
         return Side.DOWN if self is Side.UP else Side.UP
 
 
-class Phase(StrEnum):
-    EARLY_IMPULSE = "early_impulse"
-    MID_MOMENTUM = "mid_momentum"
-    WINDOW_LOCK_AGG = "window_lock_agg"
+class Stage(StrEnum):
+    STAGE_EARLY = "stage_early"
+    STAGE_LOCK = "stage_lock"
+
+
+class Strategy(StrEnum):
+    STREAK_FADE = "streak_fade"
+    FAIR_VALUE_MAKER = "fair_value_maker"
+    WINDOW_LOCK = "window_lock"
+
+    @property
+    def stage(self) -> Stage:
+        return {
+            Strategy.STREAK_FADE: Stage.STAGE_EARLY,
+            Strategy.FAIR_VALUE_MAKER: Stage.STAGE_EARLY,
+            Strategy.WINDOW_LOCK: Stage.STAGE_LOCK,
+        }[self]
 
     @property
     def timeout_ms(self) -> int:
         return {
-            Phase.EARLY_IMPULSE: 40_000,
-            Phase.MID_MOMENTUM: 45_000,
-            Phase.WINDOW_LOCK_AGG: 0,
+            Strategy.STREAK_FADE: 60_000,
+            Strategy.FAIR_VALUE_MAKER: 45_000,
+            Strategy.WINDOW_LOCK: 0,
         }[self]
 
 
@@ -100,7 +113,6 @@ class RejectReason(StrEnum):
 
 class CancelReason(StrEnum):
     TIMEOUT = "timeout"
-    RETRACE_45PCT = "retrace_45pct"
     WINDOW_CLOSE = "window_close"
     RISK_KILLSWITCH = "risk_killswitch"
     RISK_COOLDOWN = "risk_cooldown"
@@ -169,6 +181,7 @@ class RiskState:
     loss_streak: int = 0
     cooldown_until: int = 0
     last_settlement_ts: int | None = None
+    streak_cooldowns: dict[str, int] = field(default_factory=dict)
     updated_ts: int = 0
 
 
@@ -208,7 +221,8 @@ class Order:
     order_id: str
     window_id: str
     asset: str
-    phase: Phase
+    stage: Stage
+    strategy: Strategy
     side: Side
     intent_role: Role
     limit_price: Decimal
@@ -240,7 +254,8 @@ class Settlement:
     order_id: str
     window_id: str
     asset: str
-    phase: Phase
+    stage: Stage
+    strategy: Strategy
     side: Side
     shares: int
     cost_basis_usdc: int

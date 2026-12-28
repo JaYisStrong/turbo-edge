@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import ssl
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,6 +19,17 @@ CLOB_REST_URL = "https://clob.polymarket.com"
 PING_INTERVAL_SEC = 10.0
 SILENCE_TIMEOUT_SEC = 15.0
 BOOK_STALE_SEC = 5.0
+log = logging.getLogger(__name__)
+
+
+def _ssl_context() -> ssl.SSLContext:  # pragma: no cover - env-specific SSL plumbing
+    """Prefer certifi CA bundle when available (common macOS python issue)."""
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,7 +345,12 @@ class PolymarketFeed:
             subscription_task: asyncio.Task[None] | None = None
             watchdog_task: asyncio.Task[None] | None = None
             try:
-                async with websockets.connect(self.ws_url, open_timeout=10, close_timeout=5) as ws:
+                async with websockets.connect(
+                    self.ws_url,
+                    open_timeout=10,
+                    close_timeout=5,
+                    ssl=_ssl_context(),
+                ) as ws:
                     await ws.send(build_subscription(token_ids))
                     connected_ms = int(time.time() * 1000)
                     self.on_connect(connected_ms)
@@ -389,7 +407,8 @@ class PolymarketFeed:
                     backoff = 1.0
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                log.warning("polymarket ws disconnected (%s); retrying in %.1fs", exc, backoff)
                 self.on_disconnect(int(time.time() * 1000))
                 await asyncio.sleep(backoff)
                 backoff = min(15.0, backoff * 2.0)

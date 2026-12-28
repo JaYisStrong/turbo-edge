@@ -97,7 +97,7 @@ def test_engine_cancel_pending_then_fill_race(tmp_path):
     eng.open_window(w, T0*1000)
     eng.on_kline("BTC", T0*1000 + 60_000, w.t_start, Decimal("90000"), Decimal("90000"))
     ts = T0*1000 + 61_000
-    up_mid = Decimal("90180")
+    up_mid = Decimal("90450")
     eng.on_spot("BTC", ts, up_mid*Decimal("0.999999"), up_mid*Decimal("1.000001"))
     eng.on_book("BTC", Side.UP, ts, {Decimal("0.58"): 100}, {Decimal("0.60"): 100})
     eng.on_book("BTC", Side.DOWN, ts, {Decimal("0.38"): 100}, {Decimal("0.40"): 100})
@@ -131,7 +131,7 @@ def test_engine_gamma_match_and_disconnect(tmp_path):
     eng.open_window(w, T0*1000)
     eng.on_kline("BTC", T0*1000 + 60_000, w.t_start, Decimal("90000"), Decimal("90000"))
     ts = T0*1000 + 61_000
-    up_mid = Decimal("90180")
+    up_mid = Decimal("90450")
     eng.on_spot("BTC", ts, up_mid*Decimal("0.999999"), up_mid*Decimal("1.000001"))
     eng.on_book("BTC", Side.UP, ts, {Decimal("0.58"): 100}, {Decimal("0.60"): 100})
     eng.on_book("BTC", Side.DOWN, ts, {Decimal("0.38"): 100}, {Decimal("0.40"): 100})
@@ -153,16 +153,16 @@ def test_replay_validation_errors(tmp_path):
     bad.write_text("not json\n")
     with pytest.raises(ReplayError):
         load_fixture(bad)
-    bad.write_text('{"asset":"NOPE","t_start":1700000100,"scenario":"phase_a_up"}\n')
+    bad.write_text('{"asset":"NOPE","t_start":1700000100,"scenario":"fair_value_maker_up_win"}\n')
     with pytest.raises(ReplayError):
         load_fixture(bad)
-    bad.write_text('{"asset":"BTC","t_start":1700000101,"scenario":"phase_a_up"}\n')
+    bad.write_text('{"asset":"BTC","t_start":1700000101,"scenario":"fair_value_maker_up_win"}\n')
     with pytest.raises(ReplayError):
         load_fixture(bad)
     bad.write_text('{"asset":"BTC","t_start":1700000100,"scenario":"nope"}\n')
     with pytest.raises(ReplayError):
         load_fixture(bad)
-    bad.write_text('{"asset":"BTC","scenario":"phase_a_up"}\n')
+    bad.write_text('{"asset":"BTC","scenario":"fair_value_maker_up_win"}\n')
     with pytest.raises(ReplayError):
         load_fixture(bad)
     bad.write_text('# comment\n\n')
@@ -236,7 +236,7 @@ def test_engine_disconnect_cancels_open_maker(tmp_path):
     eng.open_window(w, T0*1000)
     eng.on_kline("BTC", T0*1000 + 60_000, w.t_start, Decimal("90000"), Decimal("90000"))
     ts = T0*1000 + 61_000
-    up_mid = Decimal("90180")
+    up_mid = Decimal("90450")
     eng.on_spot("BTC", ts, up_mid*Decimal("0.999999"), up_mid*Decimal("1.000001"))
     eng.on_book("BTC", Side.UP, ts, {Decimal("0.58"): 100}, {Decimal("0.60"): 100})
     eng.on_book("BTC", Side.DOWN, ts, {Decimal("0.38"): 100}, {Decimal("0.40"): 100})

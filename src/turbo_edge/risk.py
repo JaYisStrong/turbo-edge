@@ -14,12 +14,13 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime
 
-from turbo_edge.domain import RiskState
+from turbo_edge.domain import RiskState, Strategy
 
 DAILY_LOSS_LIMIT_USDC = 10_000_000
 KILL_FLOOR_USDC = 30_000_000
 LOSS_STREAK_LIMIT = 4
 COOLDOWN_MS = 900_000
+STREAK_FADE_COOLDOWN_MS = 2_700_000
 RISK_KILLSWITCH = "daily_drawdown"
 
 
@@ -65,8 +66,28 @@ def roll_day(state: RiskState, total_equity_usdc: int, now_ms: int) -> tuple[Ris
     return updated, True
 
 
-def on_settlement(state: RiskState, pnl_net_usdc: int, closed_ts_ms: int) -> tuple[RiskState, bool]:
-    """Update loss streak and trigger cooldown on the 4th consecutive losing settlement."""
+def on_settlement(
+    state: RiskState,
+    pnl_net_usdc: int,
+    closed_ts_ms: int,
+    *,
+    asset: str | None = None,
+    strategy: Strategy | str | None = None,
+) -> tuple[RiskState, bool]:
+    """Update loss streak and trigger cooldown on the 4th consecutive losing settlement.
+
+    A losing ``streak_fade`` settlement also starts a per-asset 45-minute entry cooldown
+    for that strategy only; other strategies and assets are unaffected.
+    """
+    strategy_value = strategy.value if isinstance(strategy, Strategy) else strategy
+    streak_cooldowns = dict(state.streak_cooldowns)
+    if (
+        pnl_net_usdc < 0
+        and asset is not None
+        and strategy_value == Strategy.STREAK_FADE.value
+    ):
+        until = closed_ts_ms + STREAK_FADE_COOLDOWN_MS
+        streak_cooldowns[asset] = max(streak_cooldowns.get(asset, 0), until)
     if pnl_net_usdc < 0:
         streak = state.loss_streak + 1
         if streak >= LOSS_STREAK_LIMIT:
@@ -76,6 +97,7 @@ def on_settlement(state: RiskState, pnl_net_usdc: int, closed_ts_ms: int) -> tup
                     loss_streak=0,
                     cooldown_until=closed_ts_ms + COOLDOWN_MS,
                     last_settlement_ts=closed_ts_ms,
+                    streak_cooldowns=streak_cooldowns,
                     updated_ts=closed_ts_ms,
                 ),
                 True,
@@ -85,6 +107,7 @@ def on_settlement(state: RiskState, pnl_net_usdc: int, closed_ts_ms: int) -> tup
                 state,
                 loss_streak=streak,
                 last_settlement_ts=closed_ts_ms,
+                streak_cooldowns=streak_cooldowns,
                 updated_ts=closed_ts_ms,
             ),
             False,
@@ -98,6 +121,14 @@ def on_settlement(state: RiskState, pnl_net_usdc: int, closed_ts_ms: int) -> tup
         ),
         False,
     )
+
+
+def streak_fade_cooldown_until(state: RiskState, asset: str) -> int:
+    return int(state.streak_cooldowns.get(asset, 0))
+
+
+def streak_fade_blocked(state: RiskState, asset: str, now_ms: int) -> bool:
+    return now_ms < streak_fade_cooldown_until(state, asset)
 
 
 def entry_block_reason(state: RiskState, now_ms: int) -> str | None:

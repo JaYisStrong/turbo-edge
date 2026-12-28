@@ -1,8 +1,10 @@
+import asyncio
 import json
 from decimal import Decimal
 
 import pytest
 
+import turbo_edge.feeds_binance as feeds_binance
 from turbo_edge.discovery import (
     DiscoveryError,
     GammaClient,
@@ -10,6 +12,7 @@ from turbo_edge.discovery import (
     outcome_prices_to_side,
     parse_gamma_event,
     window_from_gamma,
+    windows_ready_to_open,
 )
 from turbo_edge.domain import Side, Window
 from turbo_edge.feeds_binance import (
@@ -77,6 +80,24 @@ def test_outcome_prices_mapping_and_prefetch():
     assert desired_windows(1_700_000_100)[1][0] == 1_700_001_000
 
 
+def test_prefetched_window_opens_when_it_becomes_current():
+    window = Window(
+        window_id="btc-updown-15m-900",
+        asset="BTC",
+        t_start=900,
+        t_end=1800,
+        slug="btc-updown-15m-900",
+        up_token_id="UP",
+        down_token_id="DOWN",
+    )
+    opened = set()
+
+    assert windows_ready_to_open([window], 899_999, opened) == []
+    assert windows_ready_to_open([window], 900_000, opened) == [window]
+    opened.add(window.window_id)
+    assert windows_ready_to_open([window], 900_001, opened) == []
+
+
 def test_gamma_client_backoff_404_then_success():
     sleeps = []
     http = FakeHttp([FakeResp(404), FakeResp(404), FakeResp(200, sample_gamma())])
@@ -125,6 +146,55 @@ def test_binance_parsers_and_subscription():
     assert len(seeds) == 1 and seeds[0].close_price == Decimal("1.5")
     # still-open candle discarded
     assert parse_klines_rest([[60000, "1", "2", "0.5", "1.5", "9", 999999]], "BTC", now_ms=120000) == []
+
+
+def test_binance_feed_uses_epoch_milliseconds_for_received_events(monkeypatch):
+    import websockets
+
+    expected_ts = 1_798_382_700_125
+
+    class FakeWs:
+        def __init__(self):
+            self.frames = [
+                json.dumps(
+                    {
+                        "stream": "btcusdt@bookTicker",
+                        "data": {"s": "BTCUSDT", "b": "100", "a": "101"},
+                    }
+                )
+            ]
+
+        async def send(self, _message):
+            pass
+
+        async def recv(self):
+            if self.frames:
+                return self.frames.pop(0)
+            raise asyncio.CancelledError
+
+    class FakeConnection:
+        async def __aenter__(self):
+            return ws
+
+        async def __aexit__(self, *_args):
+            return False
+
+    ws = FakeWs()
+    monkeypatch.setattr(feeds_binance.time, "time", lambda: expected_ts / 1000)
+    monkeypatch.setattr(websockets, "connect", lambda *_args, **_kwargs: FakeConnection())
+    connected = []
+    spots = []
+    feed = feeds_binance.BinanceFeed(
+        on_spot=lambda *args: spots.append(args),
+        on_kline=lambda *_args: None,
+        on_connect=connected.append,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(feed.run())
+
+    assert connected == [expected_ts]
+    assert spots == [("BTC", expected_ts, Decimal("100"), Decimal("101"))]
 
 
 def test_polymarket_parser_registry_and_watchdog():

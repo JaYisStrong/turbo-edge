@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import math
 import os
 from collections import deque
 from dataclasses import dataclass, field
@@ -26,20 +27,16 @@ from turbo_edge.domain import (
     Heartbeat,
     Order,
     OrderStatus,
-    Phase,
     RejectReason,
     Role,
     Settlement,
     Side,
+    Stage,
+    Strategy,
     Window,
     ensure_transition,
 )
-from turbo_edge.execution import (
-    MIN_SHARES,
-    is_retraced,
-    maker_execution,
-    taker_execution,
-)
+from turbo_edge.execution import MIN_SHARES, maker_execution, taker_execution
 from turbo_edge.latency import LatencyModel
 from turbo_edge.money import ASSETS, principal_usdc, taker_fee_usdc
 from turbo_edge.orderbook import OrderBook
@@ -47,16 +44,18 @@ from turbo_edge.settlement import gamma_verdict, resolve_outcome, settlement_for
 from turbo_edge.strategy import (
     HARD_CUTOFF_SECONDS,
     StrategyInput,
-    evaluate_signal,
-    phase_for_elapsed_ms,
+    compute_pace_boost,
+    evaluate_strategy,
+    stage_for_elapsed_ms,
 )
 from turbo_edge.volatility import compute_sigma_1m, log_returns
 
 SPOT_STALE_MS = 5_000
 PM_STALE_MS = 5_000
-MICRO_REF_TOLERANCE_MS = 5_000
 SPOT_BUFFER_MS = 120_000
-KLINE_CACHE_LIMIT = 64
+KLINE_CACHE_LIMIT = 128
+MAX_OPEN_POSITIONS = 8
+MAX_POSITIONS_PER_ASSET = 2
 
 
 @dataclass(slots=True)
@@ -72,6 +71,7 @@ class AssetState:
     spot_mid: Decimal | None = None
     spot_last_ts: int = 0
     spot_buffer: deque[tuple[int, Decimal]] = field(default_factory=deque)
+    opens: dict[int, Decimal] = field(default_factory=dict)
     closes: dict[int, Decimal] = field(default_factory=dict)
     sigma_1m: float | None = None
     first_mid_after_start: tuple[int, Decimal] | None = None
@@ -80,7 +80,6 @@ class AssetState:
 @dataclass(slots=True)
 class OrderRuntime:
     print_volume: int = 0
-    extreme: Decimal | None = None
 
 
 class Engine:
@@ -100,7 +99,6 @@ class Engine:
         self.states: dict[str, AssetState] = {asset: AssetState(asset) for asset in _universe()}
         self._timers: list[tuple[int, int, str, Any]] = []
         self._seq = 0
-        self.working_by_asset: dict[str, Order] = {}
         self.working_orders: dict[str, Order] = {}
         self.filled_unsettled: dict[str, Order] = {}
         self.runtime: dict[str, OrderRuntime] = {}
@@ -158,15 +156,38 @@ class Engine:
             state.closes[int(open_time_sec)] = Decimal(close)
         self._trim_and_recompute_sigma(state)
 
-    def _append_close(self, state: AssetState, open_time_sec: int, close: Decimal) -> None:
-        state.closes[int(open_time_sec)] = close
+    def seed_klines(
+        self,
+        asset: str,
+        klines: list[tuple[int, Decimal | str, Decimal | str]],
+    ) -> None:
+        """Seed completed 1m klines (open_time_sec, open, close) from REST/replay."""
+        state = self.states[asset]
+        for open_time_sec, open_price, close_price in klines:
+            key = int(open_time_sec)
+            state.opens[key] = Decimal(open_price)
+            state.closes[key] = Decimal(close_price)
+        self._trim_and_recompute_sigma(state)
+
+    def _append_close(
+        self,
+        state: AssetState,
+        open_time_sec: int,
+        open_price: Decimal,
+        close: Decimal,
+    ) -> None:
+        key = int(open_time_sec)
+        state.opens[key] = open_price
+        state.closes[key] = close
         self._trim_and_recompute_sigma(state)
 
     def _trim_and_recompute_sigma(self, state: AssetState) -> None:
         keys = sorted(state.closes)
         if len(keys) > KLINE_CACHE_LIMIT:
-            for key in keys[: len(keys) - KLINE_CACHE_LIMIT]:
+            drop = keys[: len(keys) - KLINE_CACHE_LIMIT]
+            for key in drop:
                 state.closes.pop(key, None)
+                state.opens.pop(key, None)
             keys = keys[-KLINE_CACHE_LIMIT:]
         recent = keys[-31:]
         if len(recent) < 31:
@@ -181,6 +202,16 @@ class Engine:
         state = self.states[window.asset]
         if state.window is not None and state.window.window_id == window.window_id:
             return
+        existing = self.db.get_window(window.window_id)
+        if existing is not None:
+            # Preserve runtime-filled fields when re-opening after restart/discovery.
+            window.open_strike = existing.open_strike or window.open_strike
+            window.close_price = existing.close_price or window.close_price
+            window.outcome = existing.outcome or window.outcome
+            window.gamma_outcome = existing.gamma_outcome or window.gamma_outcome
+            window.resolution_status = existing.resolution_status or window.resolution_status
+            window.strike_source = existing.strike_source or window.strike_source
+            window.created_ts = existing.created_ts or window.created_ts
         window.created_ts = window.created_ts or now_ms
         window.updated_ts = now_ms
         self.db.save_window(window)
@@ -231,7 +262,14 @@ class Engine:
             and state.first_mid_after_start is None
         ):
             state.first_mid_after_start = (int(ts_ms), mid)
-        self._update_retrace(asset, int(ts_ms))
+            # If the scheduled :15 fallback already fired before the first spot
+            # tick arrived (common on mid-window startup/reconnect), apply the
+            # fallback now so the window does not remain permanently untradeable.
+            if int(ts_ms) >= window.t_start_ms + 15_000:
+                window.open_strike = mid
+                window.strike_source = "fallback_mid"
+                window.updated_ts = int(ts_ms)
+                self._store_window(window)
         self.evaluate_asset(asset, int(ts_ms))
 
     def on_book(
@@ -284,31 +322,36 @@ class Engine:
         )
 
     def _after_book_change(self, asset: str, ts_ms: int) -> None:
-        order = self.working_by_asset.get(asset)
-        if order is not None and order.status in {OrderStatus.OPEN, OrderStatus.CANCEL_PENDING}:
-            if order.role is Role.MAKER:
-                ask = self.states[asset].books[order.side].best_ask()
-                if ask is not None and ask <= order.limit_price:
-                    self._fill_order(order, ts_ms, maker_execution(order))
+        for order in list(self.working_orders.values()):
+            if order.asset != asset:
+                continue
+            if order.status not in {OrderStatus.OPEN, OrderStatus.CANCEL_PENDING}:
+                continue
+            if order.role is not Role.MAKER:
+                continue
+            ask = self.states[asset].books[order.side].best_ask()
+            if ask is not None and ask <= order.limit_price:
+                self._fill_order(order, ts_ms, maker_execution(order))
         self.evaluate_asset(asset, ts_ms)
 
     def on_trade(self, asset: str, side: Side, ts_ms: int, price: Decimal | str, size: int) -> None:
         """Apply a public last_trade_price print for maker queue clearance."""
         if size <= 0:
             return
-        order = self.working_by_asset.get(asset)
-        if order is None or order.side is not side:
-            return
-        if order.status not in {OrderStatus.OPEN, OrderStatus.CANCEL_PENDING}:
-            return
-        if order.role is not Role.MAKER:
-            return
-        if Decimal(price) > order.limit_price:
-            return
-        runtime = self.runtime.setdefault(order.order_id, OrderRuntime())
-        runtime.print_volume += int(size)
-        if runtime.print_volume > (order.queue_ahead or 0):
-            self._fill_order(order, int(ts_ms), maker_execution(order))
+        trade_price = Decimal(price)
+        for order in list(self.working_orders.values()):
+            if order.asset != asset or order.side is not side:
+                continue
+            if order.status not in {OrderStatus.OPEN, OrderStatus.CANCEL_PENDING}:
+                continue
+            if order.role is not Role.MAKER:
+                continue
+            if trade_price > order.limit_price:
+                continue
+            runtime = self.runtime.setdefault(order.order_id, OrderRuntime())
+            runtime.print_volume += int(size)
+            if runtime.print_volume > (order.queue_ahead or 0):
+                self._fill_order(order, int(ts_ms), maker_execution(order))
 
     def on_kline(
         self,
@@ -324,7 +367,12 @@ class Engine:
         if not closed:
             return
         state = self.states[asset]
-        self._append_close(state, int(open_time_sec), Decimal(close_price))
+        self._append_close(
+            state,
+            int(open_time_sec),
+            Decimal(open_price),
+            Decimal(close_price),
+        )
 
         strike_window = self.db.get_window_by_start(asset, int(open_time_sec))
         if strike_window is not None and strike_window.open_strike is None:
@@ -349,17 +397,24 @@ class Engine:
         if window is None or window.open_strike is not None:
             return
         state = self.states[asset]
-        if state.first_mid_after_start is None:
+        strike = None
+        if state.first_mid_after_start is not None:
+            strike = state.first_mid_after_start[1]
+        elif state.spot_mid is not None and state.spot_last_ts > 0:
+            # Bot started mid-window or missed the first post-start tick: use the
+            # latest known mid rather than leaving the window untradeable forever.
+            strike = state.spot_mid
+        if strike is None:
             return
-        window.open_strike = state.first_mid_after_start[1]
+        window.open_strike = strike
         window.strike_source = "fallback_mid"
         window.updated_ts = ts_ms
         self._store_window(window)
 
     def _hard_cutoff(self, asset: str, window_id: str, ts_ms: int) -> None:
-        order = self.working_by_asset.get(asset)
-        if order is not None and order.window_id == window_id:
-            self._force_cancel(order, ts_ms, CancelReason.WINDOW_CLOSE.value)
+        for order in list(self.working_orders.values()):
+            if order.asset == asset and order.window_id == window_id:
+                self._force_cancel(order, ts_ms, CancelReason.WINDOW_CLOSE.value)
 
     def _close_fallback(self, asset: str, window_id: str, ts_ms: int) -> None:
         window = self.db.get_window(window_id)
@@ -378,15 +433,6 @@ class Engine:
         for ts_ms, mid in reversed(state.spot_buffer):
             if ts_ms <= target_ms:
                 return mid
-        return None
-
-    def _micro_ref(self, state: AssetState, now_ms: int) -> Decimal | None:
-        target = now_ms - 60_000
-        for ts_ms, mid in reversed(state.spot_buffer):
-            if ts_ms <= target:
-                if ts_ms >= target - MICRO_REF_TOLERANCE_MS:
-                    return mid
-                return None
         return None
 
     @staticmethod
@@ -410,65 +456,182 @@ class Engine:
         )
 
     # -- entry evaluation ----------------------------------------------------------
+    def _working_for(
+        self, asset: str, stage: Stage | None = None
+    ) -> list[Order]:
+        result = []
+        for order in self.working_orders.values():
+            if order.asset != asset:
+                continue
+            if stage is not None and order.stage is not stage:
+                continue
+            result.append(order)
+        return result
+
+    def _filled_stage_in_memory(
+        self, window_id: str, asset: str, stage: Stage
+    ) -> bool:
+        return any(
+            order.window_id == window_id
+            and order.asset == asset
+            and order.stage is stage
+            for order in self.filled_unsettled.values()
+        )
+
+    def _active_exposure_count(self, asset: str | None = None) -> int:
+        filled = sum(
+            1
+            for order in self.filled_unsettled.values()
+            if asset is None or order.asset == asset
+        )
+        working = sum(
+            1
+            for order in self.working_orders.values()
+            if asset is None or order.asset == asset
+        )
+        return filled + working
+
+    def _history_candle(
+        self, asset: str, window_start_sec: int
+    ) -> tuple[Side | None, float | None]:
+        state = self.states[asset]
+        db_window = self.db.get_window_by_start(asset, window_start_sec)
+        open_px = state.opens.get(window_start_sec)
+        if open_px is None:
+            open_px = state.closes.get(window_start_sec - 60)
+        if open_px is None and db_window is not None:
+            open_px = db_window.open_strike
+        if open_px is None:
+            open_px = state.closes.get(window_start_sec)
+        close_px = state.closes.get(window_start_sec + 840)
+        if close_px is None and db_window is not None:
+            close_px = db_window.close_price
+        if close_px is None:
+            candidates = [
+                key
+                for key in state.closes
+                if window_start_sec <= key <= window_start_sec + 840
+            ]
+            if candidates:
+                close_px = state.closes[max(candidates)]
+        if open_px is None or close_px is None:
+            return None, None
+        outcome = Side.UP if close_px >= open_px else Side.DOWN
+        sigma = state.sigma_1m
+        z: float | None = None
+        if (
+            sigma is not None
+            and sigma > 0
+            and open_px > 0
+            and close_px > 0
+        ):
+            ratio = float(close_px / open_px)
+            if ratio > 0:
+                z = outcome.direction * math.log(ratio) / (sigma * math.sqrt(15.0))
+        return outcome, z
+
+    def _prior_stats(
+        self, asset: str, window: Window
+    ) -> tuple[tuple[Side | None, ...], tuple[float | None, ...]]:
+        outcomes: list[Side | None] = []
+        zs: list[float | None] = []
+        for offset in (3, 2, 1):
+            outcome, z = self._history_candle(asset, window.t_start - offset * 900)
+            outcomes.append(outcome)
+            zs.append(z)
+        return tuple(outcomes), tuple(zs)
+
+    def pace_boost(self, now_ms: int) -> bool:
+        initialized = self.db.get_initialized_ts()
+        if initialized is None:
+            initialized = now_ms
+        total, trailing = self.db.pace_counts(now_ms)
+        return compute_pace_boost(
+            initialized_ts=initialized,
+            now_ms=now_ms,
+            total_settlements=total,
+            trailing_settlements=trailing,
+        )
+
     def evaluate_asset(self, asset: str, now_ms: int) -> bool:
-        """Evaluate entry gates for one asset. Returns True iff a new order row was written."""
+        """Evaluate V2 entry gates for one asset. Returns True iff a new order row was written."""
         if not self.integrity_ok:
             return False
         state = self.states[asset]
         window = state.window
         if window is None or window.open_strike is None:
             return False
-        if asset in self.working_by_asset or asset in self.filled_unsettled:
-            return False
-        if len(self.filled_unsettled) >= 5:
-            return False
         if now_ms >= window.t_end_ms:
+            return False
+        elapsed_ms = now_ms - window.t_start_ms
+        stage = stage_for_elapsed_ms(elapsed_ms)
+        if stage is None:
+            return False
+        if self._working_for(asset, stage):
+            return False
+        if self._filled_stage_in_memory(window.window_id, asset, stage):
+            return False
+        if self.db.has_filled_order(window.window_id, asset, stage):
+            return False
+        if self._active_exposure_count() >= MAX_OPEN_POSITIONS:
+            return False
+        if self._active_exposure_count(asset) >= MAX_POSITIONS_PER_ASSET:
             return False
         if not self._feeds_fresh(state, now_ms):
             return False
-        elapsed_ms = now_ms - window.t_start_ms
-        if phase_for_elapsed_ms(elapsed_ms) is None:
-            return False
-        probe_order_id = self._order_id(window.window_id, phase_for_elapsed_ms(elapsed_ms))
-        if probe_order_id is not None and self.db.get_order(probe_order_id) is not None:
-            return False
+
         self._refresh_risk(now_ms)
-        state_risk = self.db.get_risk_state()
-        if risk.entry_block_reason(state_risk, now_ms) is not None:
+        risk_state = self.db.get_risk_state()
+        if risk.entry_block_reason(risk_state, now_ms) is not None:
             return False
 
-        plan = evaluate_signal(
-            StrategyInput(
-                asset=asset,
-                window=window,
-                now_ms=now_ms,
-                spot_mid=state.spot_mid,  # type: ignore[arg-type]
-                s0=window.open_strike,
-                books=state.books,
-                micro_ref=self._micro_ref(state, now_ms),
-                sigma_1m=state.sigma_1m,
-            )
+        prior_outcomes, prior_zs = self._prior_stats(asset, window)
+        ticks = {
+            side: self.active_tick_sizes.get((asset, side), Decimal("0.01"))
+            for side in (Side.UP, Side.DOWN)
+        }
+        strategy_input = StrategyInput(
+            asset=asset,
+            window=window,
+            now_ms=now_ms,
+            spot_mid=state.spot_mid,  # type: ignore[arg-type]
+            s0=window.open_strike,
+            books=state.books,
+            sigma_1m=state.sigma_1m,
+            prior_outcomes=prior_outcomes,
+            prior_zs=prior_zs,
+            streak_cooldown_active=risk.streak_fade_blocked(
+                risk_state, asset, now_ms
+            ),
+            boost=self.pace_boost(now_ms),
+            ticks=ticks,
         )
-        if plan is None:
-            return False
-        return self._submit_plan(asset, window, plan, now_ms)
+        strategies: tuple[Strategy, ...]
+        if stage is Stage.STAGE_EARLY:
+            strategies = (Strategy.STREAK_FADE, Strategy.FAIR_VALUE_MAKER)
+        else:
+            strategies = (Strategy.WINDOW_LOCK,)
+        for strategy in strategies:
+            probe = self._order_id(window.window_id, strategy)
+            if self.db.get_order(probe) is not None:
+                continue
+            plan = evaluate_strategy(strategy_input, strategy)
+            if plan is not None:
+                return self._submit_plan(asset, window, plan, now_ms)
+        return False
 
     @staticmethod
-    def _order_id(window_id: str, phase: Phase | None) -> str | None:
-        if phase is None:
+    def _order_id(window_id: str, strategy: Strategy | None) -> str | None:
+        if strategy is None:
             return None
-        return f"ord:{window_id}:{phase.value}"
+        return f"ord:{window_id}:{strategy.value}"
 
     def _make_runtime(self, order: Order) -> OrderRuntime:
-        extreme = None
-        if order.phase is Phase.EARLY_IMPULSE:
-            raw = order.signal_snapshot.get("mid")
-            if raw is not None:
-                extreme = Decimal(str(raw))
-        return OrderRuntime(print_volume=0, extreme=extreme)
+        _ = order
+        return OrderRuntime(print_volume=0)
 
     def _submit_plan(self, asset: str, window: Window, plan: Any, now_ms: int) -> bool:
-        order_id = f"ord:{window.window_id}:{plan.phase.value}"
+        order_id = f"ord:{window.window_id}:{plan.strategy.value}"
         tick_size = self.active_tick_sizes.get((asset, plan.side), Decimal("0.01"))
         limit_price = plan.limit_price.quantize(tick_size, rounding=ROUND_DOWN)
         cost = _order_cost(plan.shares, limit_price, asset)
@@ -485,7 +648,8 @@ class Engine:
                 order_id=order_id,
                 window_id=window.window_id,
                 asset=asset,
-                phase=plan.phase,
+                stage=plan.stage,
+                strategy=plan.strategy,
                 side=plan.side,
                 intent_role=plan.intent_role,
                 limit_price=limit_price,
@@ -505,6 +669,8 @@ class Engine:
                 {
                     "order_id": order_id,
                     "asset": asset,
+                    "stage": plan.stage.value,
+                    "strategy": plan.strategy.value,
                     "reason": order.reject_reason,
                     "shares": plan.shares,
                     "order_cost_usdc": cost,
@@ -519,7 +685,8 @@ class Engine:
             order_id=order_id,
             window_id=window.window_id,
             asset=asset,
-            phase=plan.phase,
+            stage=plan.stage,
+            strategy=plan.strategy,
             side=plan.side,
             intent_role=plan.intent_role,
             limit_price=limit_price,
@@ -544,7 +711,8 @@ class Engine:
                 {
                     "order_id": order_id,
                     "asset": asset,
-                    "phase": plan.phase.value,
+                    "stage": plan.stage.value,
+                    "strategy": plan.strategy.value,
                     "side": plan.side.value,
                     "intent_role": plan.intent_role.value,
                     "limit_price": str(limit_price),
@@ -553,7 +721,6 @@ class Engine:
                 },
                 now_ms,
             )
-        self.working_by_asset[asset] = order
         self.working_orders[order_id] = order
         self.runtime[order_id] = self._make_runtime(order)
         self._schedule(arrival_ts, "order_arrival", order_id)
@@ -633,7 +800,7 @@ class Engine:
         ensure_transition(order.status, OrderStatus.OPEN)
         order.status = OrderStatus.OPEN
         order.role = Role.MAKER
-        order.timeout_ts = ts_ms + order.phase.timeout_ms
+        order.timeout_ts = ts_ms + order.strategy.timeout_ms
         order.queue_ahead = book.queue_ahead(order.limit_price)
         order.updated_ts = ts_ms
         self.db.save_order(order)
@@ -685,10 +852,9 @@ class Engine:
                 },
                 ts_ms,
             )
-        self.working_by_asset.pop(order.asset, None)
         self.working_orders.pop(order.order_id, None)
         self.runtime.pop(order.order_id, None)
-        self.filled_unsettled[order.asset] = order
+        self.filled_unsettled[order.order_id] = order
         self._refresh_risk(ts_ms)
         return True
 
@@ -725,7 +891,6 @@ class Engine:
                 {"order_id": order.order_id, "asset": order.asset, "reason": reason},
                 ts_ms,
             )
-        self.working_by_asset.pop(order.asset, None)
         self.working_orders.pop(order.order_id, None)
         self.runtime.pop(order.order_id, None)
 
@@ -795,7 +960,6 @@ class Engine:
                 },
                 ts_ms,
             )
-        self.working_by_asset.pop(order.asset, None)
         self.working_orders.pop(order_id, None)
         self.runtime.pop(order_id, None)
 
@@ -822,13 +986,12 @@ class Engine:
                 {"order_id": order.order_id, "asset": order.asset, "reason": reason},
                 ts_ms,
             )
-        self.working_by_asset.pop(order.asset, None)
         self.working_orders.pop(order.order_id, None)
         self.runtime.pop(order.order_id, None)
         return True
 
     def _cancel_open_working(self, ts_ms: int, reason: str) -> None:
-        for order in list(self.working_by_asset.values()):
+        for order in list(self.working_orders.values()):
             if order.status in {
                 OrderStatus.CREATED,
                 OrderStatus.IN_FLIGHT,
@@ -836,27 +999,6 @@ class Engine:
                 OrderStatus.CANCEL_PENDING,
             }:
                 self._force_cancel(order, ts_ms, reason)
-
-    def _update_retrace(self, asset: str, ts_ms: int) -> None:
-        order = self.working_by_asset.get(asset)
-        if order is None or order.phase is not Phase.EARLY_IMPULSE:
-            return
-        if order.status is not OrderStatus.OPEN or order.role is not Role.MAKER:
-            return
-        window = self.states[asset].window
-        mid = self.states[asset].spot_mid
-        if window is None or window.open_strike is None or mid is None:
-            return
-        runtime = self.runtime.setdefault(order.order_id, self._make_runtime(order))
-        extreme = runtime.extreme if runtime.extreme is not None else mid
-        s0 = window.open_strike
-        if order.side is Side.UP:
-            extreme = max(extreme, mid)
-        else:
-            extreme = min(extreme, mid)
-        runtime.extreme = extreme
-        if is_retraced(order.side, s0, extreme, mid):
-            self.trigger_cancel(order.order_id, ts_ms, CancelReason.RETRACE_45PCT.value)
 
     # -- risk ----------------------------------------------------------------------
     def _refresh_risk(self, now_ms: int) -> Any:
@@ -900,86 +1042,115 @@ class Engine:
         ts_ms: int,
         close_price: Decimal | str,
         source: str = "binance_1m_kline",
-    ) -> Settlement | None:
-        """Resolve a closed window locally and book exactly one settlement per filled position."""
+    ) -> list[Settlement]:
+        """Resolve a closed window and book one settlement per filled stage position."""
         window = self.db.get_window(window_id)
-        if window is None or window.outcome is not None:
-            return self.db.get_settlement_for_window(window_id, asset) if window else None
+        if window is None:
+            return []
+        if window.outcome is not None:
+            return self.db.get_settlements_for_window(window_id, asset)
         if window.open_strike is None:
-            return None
+            return []
         close_dec = Decimal(close_price)
         outcome = resolve_outcome(window.open_strike, close_dec)
 
-        working = self.working_by_asset.get(asset)
-        if working is not None and working.window_id == window_id and working.status not in TERMINAL_STATUSES:
-            self._force_cancel(working, ts_ms, CancelReason.WINDOW_CLOSE.value)
+        for working in list(self.working_orders.values()):
+            if (
+                working.asset == asset
+                and working.window_id == window_id
+                and working.status not in TERMINAL_STATUSES
+            ):
+                self._force_cancel(working, ts_ms, CancelReason.WINDOW_CLOSE.value)
 
         window.close_price = close_dec
         window.outcome = outcome
         window.resolution_status = "provisional"
         window.updated_ts = ts_ms
-        order = self.filled_unsettled.get(asset)
-        if order is None or order.window_id != window_id:
+
+        orders_by_id: dict[str, Order] = {
+            order.order_id: order
+            for order in self.filled_unsettled.values()
+            if order.window_id == window_id and order.asset == asset
+        }
+        for order in self.db.unsettled_filled_orders(asset):
+            if order.window_id == window_id:
+                orders_by_id[order.order_id] = order
+        orders = sorted(
+            orders_by_id.values(),
+            key=lambda order: (order.fill_ts or 0, order.order_id),
+        )
+        if not orders:
             self._store_window(window)
-            return None
+            return []
 
         closed_ms = window.t_end_ms
-        lag: int | None = None
-        won = order.side is outcome
-        if won:
-            lag = self.latency.settlement_lag_sec(window_id, asset)
-        settlement = settlement_for_order(
-            order,
-            window,
-            close_dec,
-            outcome=outcome,
-            source=source,
-            lag_sec=lag,
-        )
-        payout = settlement.payout_usdc
-        pnl_net = settlement.pnl_net_usdc
-        unlock_at = settlement.unlock_at
+        settlements: list[Settlement] = []
+        cooldown = False
         with self.db.transaction():
-            ledger.settle_position(
-                self.db,
-                principal_usdc=order.principal_usdc,
-                payout_usdc=payout,
-                ts=ts_ms,
-                ref_id=order.order_id,
-            )
-            self.db.save_settlement(settlement)
             self._store_window(window)
-            state = self.db.get_risk_state()
-            state, cooldown = risk.on_settlement(state, pnl_net, closed_ms)
-            self.db.save_risk_state(state)
-            self.db.add_event(
-                "window_settled",
-                {
-                    "asset": asset,
-                    "window_id": window_id,
-                    "order_id": order.order_id,
-                    "won": won,
-                    "outcome": outcome.value,
-                    "payout_usdc": payout,
-                    "pnl_net_usdc": pnl_net,
-                    "unlock_at": unlock_at,
-                    "resolution_source": source,
-                },
-                ts_ms,
-            )
-        self.filled_unsettled.pop(asset, None)
-        if won and unlock_at is not None:
-            self._schedule(unlock_at, "redeem", order.order_id)
+            risk_state = self.db.get_risk_state()
+            for order in orders:
+                won = order.side is outcome
+                lag: int | None = None
+                if won:
+                    lag = self.latency.settlement_lag_sec(window_id, asset)
+                settlement = settlement_for_order(
+                    order,
+                    window,
+                    close_dec,
+                    outcome=outcome,
+                    source=source,
+                    lag_sec=lag,
+                )
+                ledger.settle_position(
+                    self.db,
+                    principal_usdc=order.principal_usdc,
+                    payout_usdc=settlement.payout_usdc,
+                    ts=ts_ms,
+                    ref_id=order.order_id,
+                )
+                self.db.save_settlement(settlement)
+                risk_state, triggered = risk.on_settlement(
+                    risk_state,
+                    settlement.pnl_net_usdc,
+                    closed_ms,
+                    asset=asset,
+                    strategy=order.strategy,
+                )
+                cooldown = cooldown or triggered
+                self.db.add_event(
+                    "window_settled",
+                    {
+                        "asset": asset,
+                        "window_id": window_id,
+                        "order_id": order.order_id,
+                        "stage": order.stage.value,
+                        "strategy": order.strategy.value,
+                        "won": won,
+                        "outcome": outcome.value,
+                        "payout_usdc": settlement.payout_usdc,
+                        "pnl_net_usdc": settlement.pnl_net_usdc,
+                        "unlock_at": settlement.unlock_at,
+                        "resolution_source": source,
+                    },
+                    ts_ms,
+                )
+                settlements.append(settlement)
+            self.db.save_risk_state(risk_state)
+        for settlement in settlements:
+            self.filled_unsettled.pop(settlement.order_id, None)
+            if settlement.won and settlement.unlock_at is not None:
+                self._schedule(settlement.unlock_at, "redeem", settlement.order_id)
 
         if cooldown:
             self.db.add_event(
                 "cooldown_triggered",
-                {"cooldown_until": state.cooldown_until, "closed_ts": closed_ms},
+                {"cooldown_until": risk_state.cooldown_until, "closed_ts": closed_ms},
                 ts_ms,
             )
             self._cancel_open_working(ts_ms, CancelReason.RISK_COOLDOWN.value)
         self._refresh_risk(ts_ms)
-        return settlement
+        return settlements
 
     def settle_windows(
         self,
@@ -997,15 +1168,15 @@ class Engine:
         )
         settled: list[Settlement] = []
         for asset, window_id, ts_ms, close_price, source in ordered:
-            settlement = self.settle_window(
-                asset,
-                window_id,
-                ts_ms,
-                close_price,
-                source,
+            settled.extend(
+                self.settle_window(
+                    asset,
+                    window_id,
+                    ts_ms,
+                    close_price,
+                    source,
+                )
             )
-            if settlement is not None:
-                settled.append(settlement)
         return settled
 
     def _redeem_order(self, order_id: str, ts_ms: int) -> bool:
@@ -1055,12 +1226,12 @@ class Engine:
             self._store_window(window)
             return None
         match = gamma_verdict(window.outcome, gamma_outcome)
-        settlement = self.db.get_settlement_for_window(window_id, asset)
+        settlements = self.db.get_settlements_for_window(window_id, asset)
         if match:
             window.resolution_status = "verified"
             window.updated_ts = ts_ms
             self._store_window(window)
-            if settlement is not None:
+            for settlement in settlements:
                 settlement.gamma_outcome = gamma_outcome
                 settlement.gamma_verified = True
                 settlement.resolution_status = "verified"
@@ -1070,7 +1241,7 @@ class Engine:
         window.resolution_status = "mismatch"
         window.updated_ts = ts_ms
         self._store_window(window)
-        if settlement is not None:
+        for settlement in settlements:
             settlement.gamma_outcome = gamma_outcome
             settlement.gamma_verified = False
             settlement.resolution_status = "mismatch"
@@ -1106,9 +1277,8 @@ class Engine:
             {"asset": asset, "reason": "polymarket_disconnect", "ts": ts_ms},
             ts_ms,
         )
-        for name in assets:
-            order = self.working_by_asset.get(name)
-            if order is not None and order.status is OrderStatus.OPEN:
+        for order in list(self.working_orders.values()):
+            if order.asset in assets and order.status is OrderStatus.OPEN:
                 self.trigger_cancel(order.order_id, ts_ms, CancelReason.FEED_RESET.value)
 
     def handle_invalid_pm_book(
@@ -1131,9 +1301,9 @@ class Engine:
             },
             ts_ms,
         )
-        order = self.working_by_asset.get(asset)
-        if order is not None:
-            self._force_cancel(order, ts_ms, CancelReason.FEED_RESET.value)
+        for order in list(self.working_orders.values()):
+            if order.asset == asset:
+                self._force_cancel(order, ts_ms, CancelReason.FEED_RESET.value)
 
     def _fetch_recovery_close(self, asset: str, window: Window) -> Decimal | None:
         """Fetch S_end from Binance REST, with a last-known-bookTicker fallback."""
@@ -1201,7 +1371,7 @@ class Engine:
         for order in self.db.working_orders():
             self._force_cancel(order, now_ms, CancelReason.RESTART_RECONCILE.value)
         for order in self.db.unsettled_filled_orders():
-            self.filled_unsettled[order.asset] = order
+            self.filled_unsettled[order.order_id] = order
         state = self.db.get_risk_state()
         total = self.db.get_balance().total_equity_usdc
         state, rolled, was_halted = risk.recover(state, total, now_ms)
@@ -1211,14 +1381,19 @@ class Engine:
             {
                 "was_halted": was_halted,
                 "rolled_day": rolled,
-                "open_positions": sorted(self.filled_unsettled),
+                "open_positions": sorted(
+                    {order.asset for order in self.filled_unsettled.values()}
+                ),
                 "total_equity_usdc": total,
             },
             now_ms,
         )
         self._process_matured_redemptions(now_ms)
-        for asset, order in list(self.filled_unsettled.items()):
-            window = self.db.get_window(order.window_id)
+        pairs = sorted(
+            {(order.asset, order.window_id) for order in self.filled_unsettled.values()}
+        )
+        for asset, window_id in pairs:
+            window = self.db.get_window(window_id)
             if window is not None and window.t_end_ms <= now_ms:
                 close_price = window.close_price
                 recovery_source = "recovery_stored_close"
@@ -1232,7 +1407,7 @@ class Engine:
                 if window.open_strike is not None and close_price is not None:
                     self.settle_window(
                         asset,
-                        window.window_id,
+                        window_id,
                         now_ms,
                         close_price,
                         recovery_source,
@@ -1250,7 +1425,7 @@ class Engine:
             return "FEED_DEGRADED"
         if self.filled_unsettled:
             return "OPEN"
-        if self.working_by_asset:
+        if self.working_orders:
             return "WORKING"
         return "SCANNING"
 
@@ -1279,8 +1454,13 @@ class Engine:
                     for asset, st in self.states.items()
                 },
                 "cooldown_until": state.cooldown_until,
-                "open_positions": sorted(self.filled_unsettled),
-                "working_orders": sorted(self.working_by_asset),
+                "open_positions": sorted(
+                    {order.asset for order in self.filled_unsettled.values()}
+                ),
+                "working_orders": sorted(
+                    {order.asset for order in self.working_orders.values()}
+                ),
+                "pace_boost": self.pace_boost(now_ms),
                 "integrity_ok": self.integrity_ok,
             }
             self.db.set_heartbeat(

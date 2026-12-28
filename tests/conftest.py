@@ -53,12 +53,28 @@ def make_window(
 
 
 def seed_close_history(engine, asset: str = "BTC", t_start: int = T0) -> None:
+    """Seed 120 continuous one-minute klines ending at ``base`` with stable sigma.
+
+    The last three completed 15m candles are all UP with moderate cumulative z, which
+    makes this helper suitable for both fair-value and streak-fade entry tests.
+    """
     base = BASE_PRICES.get(asset, Decimal("100"))
-    closes = [
-        (t_start - 60 * (31 - index), base * (Decimal(1) + Decimal("0.0004") * (1 if index % 2 == 0 else -1)))
-        for index in range(31)
-    ]
-    engine.seed_closes(asset, closes)
+    drift = Decimal("0.00008")
+    wiggle = Decimal("0.0008")
+    price = Decimal(1)
+    raw = []
+    for index in range(120):
+        open_time = t_start - 60 * (120 - index)
+        open_price = price
+        ret = drift + (wiggle if index % 2 == 0 else -wiggle)
+        close_price = open_price * (Decimal(1) + ret)
+        raw.append((open_time, open_price, close_price))
+        price = close_price
+    scale = base / price
+    engine.seed_klines(
+        asset,
+        [(open_time, open_price * scale, close_price * scale) for open_time, open_price, close_price in raw],
+    )
 
 
 def book(asks: dict[str, int], bids: dict[str, int] | None = None):
@@ -73,7 +89,8 @@ def snapshot_rows(db: Database, limit: int = 100) -> dict[str, list[dict]]:
             "order_id": o.order_id,
             "window_id": o.window_id,
             "asset": o.asset,
-            "phase": o.phase.value,
+            "stage": o.stage.value,
+            "strategy": o.strategy.value,
             "side": o.side.value,
             "intent_role": o.intent_role.value,
             "role": o.role.value if o.role else None,
@@ -98,7 +115,8 @@ def snapshot_rows(db: Database, limit: int = 100) -> dict[str, list[dict]]:
             "order_id": s.order_id,
             "window_id": s.window_id,
             "asset": s.asset,
-            "phase": s.phase.value,
+            "stage": s.stage.value,
+            "strategy": s.strategy.value,
             "side": s.side.value,
             "shares": s.shares,
             "cost_basis_usdc": s.cost_basis_usdc,

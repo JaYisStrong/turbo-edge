@@ -257,3 +257,141 @@ def test_reconcile_detects_total_equity_bucket_mismatch(database):
     database.conn.commit()
     errors = database.reconcile()
     assert any("total_equity mismatch" in error for error in errors)
+
+
+def test_schema_v1_is_rejected_and_fresh_db_is_v2(tmp_path):
+    import sqlite3
+
+    import turbo_edge.db as db_module
+
+    old_path = tmp_path / "old.db"
+    conn = sqlite3.connect(old_path)
+    conn.execute("CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute("INSERT INTO schema_meta(key, value) VALUES ('schema_version', '1')")
+    conn.commit()
+    conn.close()
+    with pytest.raises(RuntimeError, match="unsupported schema version"):
+        init_db(old_path)
+
+    fresh = init_db(tmp_path / "fresh.db", now_ms=12345)
+    try:
+        assert db_module.SCHEMA_VERSION == "2"
+        assert fresh.get_initialized_ts() == 12345
+        version = fresh.conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+        ).fetchone()["value"]
+        assert version == "2"
+        assert fresh.pace_counts(12345) == (0, 0)
+        state = fresh.get_risk_state()
+        state.streak_cooldowns = {"BTC": 999, "ETH": 2_701_000}
+        state.loss_streak = 2
+        fresh.save_risk_state(state)
+        loaded = fresh.get_risk_state()
+        assert loaded.streak_cooldowns == {"BTC": 999, "ETH": 2_701_000}
+        assert loaded.loss_streak == 2
+    finally:
+        fresh.close()
+
+
+def test_streak_fade_loss_sets_per_asset_45m_cooldown_only():
+    from turbo_edge.domain import Strategy
+
+    state = risk.new_risk_state(0, 40_000_000)
+    closed = 1_000_000
+    state, cooling = risk.on_settlement(
+        state,
+        -500,
+        closed,
+        asset="BTC",
+        strategy=Strategy.STREAK_FADE,
+    )
+    assert not cooling
+    assert state.loss_streak == 1
+    assert state.streak_cooldowns["BTC"] == closed + risk.STREAK_FADE_COOLDOWN_MS
+    assert risk.streak_fade_cooldown_until(state, "BTC") == closed + 2_700_000
+    assert risk.streak_fade_blocked(state, "BTC", closed)
+    assert risk.streak_fade_blocked(state, "BTC", closed + 2_699_999)
+    assert not risk.streak_fade_blocked(state, "BTC", closed + 2_700_000)
+    assert not risk.streak_fade_blocked(state, "ETH", closed)
+
+    # Non-streak losses on another asset do not create a per-asset streak cooldown.
+    state, _ = risk.on_settlement(
+        state,
+        -500,
+        closed + 10,
+        asset="ETH",
+        strategy=Strategy.FAIR_VALUE_MAKER,
+    )
+    assert "ETH" not in state.streak_cooldowns
+    assert state.loss_streak == 2
+
+    # Older timestamps never shorten an existing cooldown; newer ones extend it.
+    state, _ = risk.on_settlement(
+        state,
+        -500,
+        closed - 50_000,
+        asset="BTC",
+        strategy="streak_fade",
+    )
+    assert state.streak_cooldowns["BTC"] == closed + 2_700_000
+    state, cooling = risk.on_settlement(
+        state,
+        -500,
+        closed + 20_000,
+        asset="BTC",
+        strategy="streak_fade",
+    )
+    assert state.streak_cooldowns["BTC"] == closed + 20_000 + 2_700_000
+    # This was the fourth consecutive loss, so the global cooldown also tripped.
+    assert cooling is True
+    assert state.loss_streak == 0
+    assert state.cooldown_until == closed + 20_000 + risk.COOLDOWN_MS
+
+    # A win clears the global loss streak but preserves per-asset streak cooldowns.
+    before = dict(state.streak_cooldowns)
+    state, cooling = risk.on_settlement(
+        state,
+        1_000,
+        closed + 30_000,
+        asset="BTC",
+        strategy=Strategy.STREAK_FADE,
+    )
+    assert not cooling and state.loss_streak == 0
+    assert state.streak_cooldowns == before
+
+
+def test_fourth_loss_with_streak_fade_persists_both_cooldowns():
+    from turbo_edge.domain import Strategy
+
+    state = risk.new_risk_state(0, 40_000_000)
+    state.loss_streak = 3
+    closed = 200_000
+    state, cooling = risk.on_settlement(
+        state,
+        -1,
+        closed,
+        asset="SOL",
+        strategy=Strategy.STREAK_FADE,
+    )
+    assert cooling
+    assert state.loss_streak == 0
+    assert state.cooldown_until == closed + risk.COOLDOWN_MS
+    assert state.streak_cooldowns["SOL"] == closed + risk.STREAK_FADE_COOLDOWN_MS
+
+
+def test_reset_and_recover_preserve_streak_cooldowns():
+    state = risk.RiskState(
+        day_utc=risk.utc_day(0),
+        day_anchor_equity_usdc=40_000_000,
+        killswitch_halted=True,
+        killswitch_reason="daily_drawdown",
+        loss_streak=2,
+        cooldown_until=900_000,
+        streak_cooldowns={"BTC": 2_700_000, "SOL": 3_000_000},
+        updated_ts=1,
+    )
+    reset = risk.reset_killswitch(state, 35_000_000, 100)
+    assert reset.streak_cooldowns == {"BTC": 2_700_000, "SOL": 3_000_000}
+    recovered, rolled, was_halted = risk.recover(state, 35_000_000, 86_500_000)
+    assert was_halted and rolled
+    assert recovered.streak_cooldowns == {"BTC": 2_700_000, "SOL": 3_000_000}

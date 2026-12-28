@@ -1,14 +1,18 @@
 """Binance spot feed parsing and public WebSocket/REST client.
 
 Streams: 5 assets x (@bookTicker + @kline_1m) = 10 streams on
-wss://stream.binance.com:9443/stream. REST klines seed completed 1m closes
-(limit=33, discard still-open candle) so sigma_1m is ready immediately.
+wss://stream.binance.com:9443/stream. REST klines seed ~120 completed 1m
+opens/closes (discard still-open candle) so sigma_1m and 3-window 15m streak
+history are ready immediately.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import ssl
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
@@ -24,8 +28,19 @@ SYMBOLS: dict[str, str] = {
     "DOGE": "DOGEUSDT",
 }
 SYMBOL_TO_ASSET: dict[str, str] = {symbol: asset for asset, symbol in SYMBOLS.items()}
-KLINE_LIMIT = 33
+KLINE_LIMIT = 120
 WS_SILENCE_TIMEOUT_SEC = 10.0
+log = logging.getLogger(__name__)
+
+
+def _ssl_context() -> ssl.SSLContext:  # pragma: no cover - env-specific SSL plumbing
+    """Prefer certifi CA bundle when available (common macOS python issue)."""
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,10 +199,10 @@ class BinanceFeed:
                     response = await client.get(klines_url(asset, self.rest_url))
                     response.raise_for_status()
                     entries = [
-                        (seed.open_time_sec, seed.close_price)
+                        (seed.open_time_sec, seed.open_price, seed.close_price)
                         for seed in parse_klines_rest(response.json(), asset, now_ms)
                     ]
-                    engine.seed_closes(asset, entries)
+                    engine.seed_klines(asset, entries)
                     count += len(entries)
                 except Exception as exc:  # noqa: BLE001 - one asset failure must not break others
                     engine.db.add_event(
@@ -203,13 +218,19 @@ class BinanceFeed:
         backoff = 1.0
         while True:
             try:
-                async with websockets.connect(self.ws_url, open_timeout=10, close_timeout=5) as ws:
+                async with websockets.connect(
+                    self.ws_url,
+                    open_timeout=10,
+                    close_timeout=5,
+                    ssl=_ssl_context(),
+                ) as ws:
                     await ws.send(subscription_message())
                     if self.on_connect is not None:
-                        self.on_connect(int(asyncio.get_running_loop().time() * 1000))
+                        self.on_connect(int(time.time() * 1000))
+                    backoff = 1.0
                     while True:
                         raw = await asyncio.wait_for(ws.recv(), timeout=WS_SILENCE_TIMEOUT_SEC)
-                        now_ms = int(asyncio.get_running_loop().time() * 1000)
+                        now_ms = int(time.time() * 1000)
                         event = parse_binance_message(raw, now_ms)
                         if event is None:
                             continue
@@ -223,9 +244,9 @@ class BinanceFeed:
                                 event.open_price,
                                 event.close_price,
                             )
-                    backoff = 1.0
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                log.warning("binance ws disconnected (%s); retrying in %.1fs", exc, backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(15.0, backoff * 2.0)

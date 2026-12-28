@@ -9,7 +9,7 @@ from turbo_edge.cli import main
 from turbo_edge.clock import RealClock, VirtualClock
 from turbo_edge.config import ConfigError, load_settings
 from turbo_edge.db import Database, init_db
-from turbo_edge.domain import OrderStatus, Phase, Role, Side, Window
+from turbo_edge.domain import OrderStatus, Role, Side, Stage, Strategy, Window
 from turbo_edge.engine import Engine
 from turbo_edge.latency import LatencyModel
 from turbo_edge.live import BotLock, parse_sntp_offset_ms
@@ -110,45 +110,87 @@ def test_discovery_more(tmp_path):
     assert to_prefetch(1700000100) == [1700000100, 1700001000]
 
 
-def test_engine_phase_b_taker_and_risk_block(tmp_path):
-    db = init_db(tmp_path / "b.db", starting_equity_usdc=40_000_000, now_ms=T0*1000)
+def test_engine_window_lock_taker_fills_at_favored_ask(tmp_path):
+    db = init_db(tmp_path / "b.db", starting_equity_usdc=40_000_000, now_ms=T0 * 1000)
     engine = Engine(db, latency=LatencyModel(42), seed=42)
-    # seed history
-    closes = [(T0 - 60 * (31 - i), Decimal("3000") * (Decimal("1.0004") if i % 2 == 0 else Decimal("0.9996"))) for i in range(31)]
+    closes = [
+        (
+            T0 - 60 * (31 - i),
+            Decimal("3000") * (Decimal("1.0004") if i % 2 == 0 else Decimal("0.9996")),
+        )
+        for i in range(31)
+    ]
     engine.seed_closes("ETH", closes)
-    w = Window(window_id="eth-updown-15m-1700000100", asset="ETH", t_start=T0, t_end=T0+900, slug="eth-updown-15m-1700000100", up_token_id="u", down_token_id="d")
-    engine.open_window(w, T0*1000)
-    engine.on_kline("ETH", T0*1000 + 60_000, w.t_start, Decimal("3000"), Decimal("3000"))
-    # micro ref at +241s
-    engine.on_spot("ETH", T0*1000 + 241_000, Decimal("2997")*Decimal("0.999999"), Decimal("2997")*Decimal("1.000001"))
-    # signal at +301s with big move and spread 0.01
-    ts = T0*1000 + 301_000
-    mid = Decimal("3030")
-    engine.on_spot("ETH", ts, mid*Decimal("0.999999"), mid*Decimal("1.000001"))
-    engine.on_book("ETH", Side.UP, ts, {Decimal("0.69"): 100}, {Decimal("0.70"): 100})
-    engine.on_book("ETH", Side.DOWN, ts, {Decimal("0.29"): 100}, {Decimal("0.30"): 100})
+    w = Window(
+        window_id="eth-updown-15m-1700000100",
+        asset="ETH",
+        t_start=T0,
+        t_end=T0 + 900,
+        slug="eth-updown-15m-1700000100",
+        up_token_id="u",
+        down_token_id="d",
+        open_strike=Decimal("3000"),
+    )
+    engine.open_window(w, T0 * 1000)
+    engine.on_kline("ETH", T0 * 1000 + 60_000, w.t_start, Decimal("3000"), Decimal("3000"))
+    ts = T0 * 1000 + 601_000
+    mid = Decimal("3030")  # +1.0%
+    engine.on_spot("ETH", ts, mid * Decimal("0.999999"), mid * Decimal("1.000001"))
+    engine.on_book("ETH", Side.UP, ts, {Decimal("0.78"): 100}, {Decimal("0.79"): 100})
+    engine.on_book("ETH", Side.DOWN, ts, {Decimal("0.19"): 100}, {Decimal("0.20"): 100})
     orders = db.list_orders()
     assert len(orders) == 1
     o = orders[0]
-    assert o.phase == Phase.MID_MOMENTUM
+    assert o.order_id == f"ord:{w.window_id}:window_lock"
+    assert o.stage is Stage.STAGE_LOCK
+    assert o.strategy is Strategy.WINDOW_LOCK
+    assert o.intent_role is Role.TAKER
+    assert o.limit_price == Decimal("0.80")
     engine.advance_to(o.arrival_ts)
     o = db.get_order(o.order_id)
     assert o.status == OrderStatus.FILLED
-    assert o.role == Role.TAKER
-    assert o.fee_usdc > 0
+    assert o.role is Role.TAKER
+    assert o.fill_price == Decimal("0.79")
+    assert o.shares == 5
+    assert o.principal_usdc == 3_950_000
+    assert o.fee_usdc == 8_300
+    assert db.reconcile() == []
     db.close()
 
-def test_execution_helpers():
-    from turbo_edge.execution import is_retraced, retrace_fraction
-    # UP impulse 100 -> 101, retrace to 100.54 is 46%
-    assert is_retraced(Side.UP, Decimal("100"), Decimal("101"), Decimal("100.54"))
-    assert not is_retraced(Side.UP, Decimal("100"), Decimal("101"), Decimal("100.56"))
-    assert is_retraced(Side.DOWN, Decimal("100"), Decimal("99"), Decimal("99.46"))
-    assert not is_retraced(Side.DOWN, Decimal("100"), Decimal("99"), Decimal("99.44"))
-    assert not is_retraced(Side.UP, Decimal("100"), Decimal("100"), Decimal("99"))
-    assert not is_retraced(Side.DOWN, Decimal("100"), Decimal("100"), Decimal("101"))
-    assert retrace_fraction(Side.UP, Decimal("100"), Decimal("100"), Decimal("99")) == Decimal("0")
-    assert retrace_fraction(Side.DOWN, Decimal("100"), Decimal("100"), Decimal("101")) == Decimal("0")
+
+def test_engine_risk_block_prevents_entries(tmp_path):
+    db = init_db(tmp_path / "risk.db", starting_equity_usdc=40_000_000, now_ms=T0 * 1000)
+    engine = Engine(db, latency=LatencyModel(42), seed=42)
+    closes = [
+        (T0 - 60 * (31 - i), Decimal("90000") * (Decimal("1.0004") if i % 2 == 0 else Decimal("0.9996")))
+        for i in range(31)
+    ]
+    engine.seed_closes("BTC", closes)
+    w = Window(
+        window_id="btc-updown-15m-1700000100",
+        asset="BTC",
+        t_start=T0,
+        t_end=T0 + 900,
+        slug="btc-updown-15m-1700000100",
+        up_token_id="u",
+        down_token_id="d",
+        open_strike=Decimal("90000"),
+    )
+    engine.open_window(w, T0 * 1000)
+    engine.on_kline("BTC", T0 * 1000 + 60_000, w.t_start, Decimal("90000"), Decimal("90000"))
+    state = db.get_risk_state()
+    state.killswitch_halted = True
+    state.killswitch_reason = "daily_drawdown"
+    db.save_risk_state(state)
+    ts = T0 * 1000 + 61_000
+    mid = Decimal("90450")
+    engine.on_spot("BTC", ts, mid * Decimal("0.999999"), mid * Decimal("1.000001"))
+    engine.on_book("BTC", Side.UP, ts, {Decimal("0.58"): 100}, {Decimal("0.60"): 100})
+    engine.on_book("BTC", Side.DOWN, ts, {Decimal("0.38"): 100}, {Decimal("0.40"): 100})
+    assert db.list_orders() == []
+    status = engine.tick(ts)
+    assert status == "KILL_SWITCH"
+    db.close()
 
 
 def test_main_module_entrypoint():

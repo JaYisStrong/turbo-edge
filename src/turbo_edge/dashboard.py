@@ -75,12 +75,12 @@ def launch_dashboard(db_path: str | os.PathLike[str] | None = None, port: int = 
     os.execvpe(sys.executable, args, env)
 
 
-def _phase_rows(metrics: dict[str, Any], key: str) -> list[dict[str, Any]]:
+def _strategy_rows(metrics: dict[str, Any], key: str) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     block = metrics.get(key, {})
-    for phase in ("early_impulse", "mid_momentum", "window_lock_agg"):
+    for strategy in ("streak_fade", "fair_value_maker", "window_lock"):
         item = block.get(
-            phase,
+            strategy,
             {
                 "trades": 0,
                 "wins": 0,
@@ -92,7 +92,7 @@ def _phase_rows(metrics: dict[str, Any], key: str) -> list[dict[str, Any]]:
         )
         rows.append(
             {
-                "phase": phase,
+                "strategy": strategy,
                 "trades": int(item.get("trades", 0)),
                 "wins": int(item.get("wins", 0)),
                 "win_rate": float(item.get("win_rate", 0.0)),
@@ -103,7 +103,6 @@ def _phase_rows(metrics: dict[str, Any], key: str) -> list[dict[str, Any]]:
         )
     return rows
 
-
 def build_dashboard_context(
     db_path: str | os.PathLike[str] = DEFAULT_DB_PATH,
     *,
@@ -112,16 +111,17 @@ def build_dashboard_context(
     """Pure data layer for the dashboard; reads the DB via a read-only connection."""
     metrics = compute_metrics(db_path, now_ms=now_ms)
     status = metrics["heartbeat_status"]
-    pnl_rows = _phase_rows(metrics, "pnl_by_phase_24h")
+    pnl_rows = _strategy_rows(metrics, "pnl_by_strategy_24h")
     cash_lag = metrics["cash_lag"]
     cash_rows = [
         {
-            "phase": phase,
+            "strategy": strategy,
             "count": int(item["count"]),
             "blocked_notional": format_usdc(int(item["blocked_notional_usdc"])),
         }
-        for phase, item in cash_lag["by_phase"].items()
+        for strategy, item in cash_lag["by_strategy"].items()
     ]
+    pace = metrics["pace"]
     risk = metrics["risk"]
     if metrics["heartbeat"] is None:
         heartbeat_text = "never"
@@ -141,6 +141,9 @@ def build_dashboard_context(
         "trades_per_hour": f"{metrics['trades_per_hour']:.2f}",
         "conversion_pct": f"{metrics['window_conversion_24h'] * 100:.1f}%",
         "target_progress_pct": f"{metrics['target_progress'] * 100:.1f}%",
+        "pace_boost": "BOOST" if pace["boost_active"] else "NORMAL",
+        "trailing_3h_rate": f"{pace['trailing_trades_per_hour']:.2f}/h",
+        "trailing_3h_settled": str(pace["trailing_3h_settled"]),
         "cash_lag_count": str(cash_lag["count"]),
         "cash_lag_notional": format_usdc(cash_lag["blocked_notional_usdc"]),
         "killswitch": "LATCHED" if risk["killswitch_halted"] else "clear",
@@ -156,11 +159,12 @@ def build_dashboard_context(
         "metrics": metrics,
         "display": display,
         "pnl_rows_24h": pnl_rows,
-        "pnl_rows_all_time": _phase_rows(metrics, "pnl_by_phase_all_time"),
+        "pnl_rows_all_time": _strategy_rows(metrics, "pnl_by_strategy_all_time"),
         "cash_lag_rows": cash_rows,
-        "plot_phases": [row["phase"] for row in pnl_rows],
+        "plot_strategies": [row["strategy"] for row in pnl_rows],
         "plot_pnl_usdc": [
-            int(metrics["pnl_by_phase_24h"][row["phase"]]["pnl_net_usdc"]) / 1_000_000 for row in pnl_rows
+            int(metrics["pnl_by_strategy_24h"][row["strategy"]]["pnl_net_usdc"]) / 1_000_000
+            for row in pnl_rows
         ],
     }
 
@@ -199,11 +203,16 @@ def _render_body(st: Any, ctx: dict[str, Any]) -> None:  # pragma: no cover - St
         )
 
     st.subheader("24h trade pace")
-    pace = st.columns(4)
-    pace[0].metric("Settled 24h", display["settled_24h"], "target 300")
-    pace[1].metric("Trades / hour", display["trades_per_hour"], "target 12.5")
-    pace[2].metric("Window conversion", display["conversion_pct"], "target 62.5%")
-    pace[3].metric("Target progress", display["target_progress_pct"])
+    pace_cols = st.columns(5)
+    pace_cols[0].metric("Settled 24h", display["settled_24h"], "target 300")
+    pace_cols[1].metric("Trades / hour", display["trades_per_hour"], "target 13.5")
+    pace_cols[2].metric("Window conversion", display["conversion_pct"], "target 62.5%")
+    pace_cols[3].metric("Target progress", display["target_progress_pct"])
+    pace_cols[4].metric(
+        "Pace controller",
+        display["pace_boost"],
+        f"{display['trailing_3h_rate']} trailing 3h",
+    )
     st.progress(min(1.0, max(0.0, float(metrics["target_progress"]))))
 
     st.subheader("Cash-lag bottleneck rejections (trailing window)")
@@ -213,7 +222,7 @@ def _render_body(st: Any, ctx: dict[str, Any]) -> None:  # pragma: no cover - St
     lag_cols[2].metric("Pending redemption", display["pending"])
     st.dataframe(ctx["cash_lag_rows"], use_container_width=True)
 
-    st.subheader("Net PnL by phase")
+    st.subheader("Net PnL by strategy")
     left, right = st.columns(2)
     left.caption("Trailing window")
     left.dataframe(ctx["pnl_rows_24h"], use_container_width=True)
@@ -225,14 +234,14 @@ def _render_body(st: Any, ctx: dict[str, Any]) -> None:  # pragma: no cover - St
         figure = go.Figure(
             data=[
                 go.Bar(
-                    x=ctx["plot_phases"],
+                    x=ctx["plot_strategies"],
                     y=ctx["plot_pnl_usdc"],
                     marker_color=["#2e7d32" if value >= 0 else "#c62828" for value in ctx["plot_pnl_usdc"]],
                 )
             ]
         )
         figure.update_layout(
-            title="Net PnL (USDC) by phase — trailing window",
+            title="Net PnL (USDC) by strategy — trailing window",
             yaxis_title="USDC",
             margin={"l": 40, "r": 20, "t": 50, "b": 40},
             height=320,

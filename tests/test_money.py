@@ -20,7 +20,7 @@ from turbo_edge.money import (
 )
 
 
-def test_fee_formula_spec_examples_phase_c():
+def test_fee_formula_spec_examples_window_lock():
     assert taker_fee_usdc(5, Decimal("0.80"), "BTC") == 40_000
     assert taker_fee_usdc(5, Decimal("0.93"), "BTC") == 16_280
     for asset in ("ETH", "SOL", "XRP", "DOGE"):

@@ -1,6 +1,6 @@
 # turbo-edge
 
-Paper-only aggressive 15-minute crypto Up/Down trading bot for the five Polymarket
+Paper-only aggressive V2 15-minute crypto Up/Down trading bot for the five Polymarket
 markets (`BTC`, `ETH`, `SOL`, `XRP`, `DOGE`), built on Python 3.12, SQLite (WAL),
 public Binance/Gamma/Polymarket feeds, and a read-only Streamlit dashboard on port
 `8502`.
@@ -16,8 +16,14 @@ public Binance/Gamma/Polymarket feeds, and a read-only Streamlit dashboard on po
   SQLite read-only (`mode=ro`) and exposes no mutation controls.
 - **Risk controls:** daily drawdown kill-switch latches at `total_equity <= anchor - $10`
   (`<= $30.00` from a `$40.00` start) and never auto-clears at UTC rollover; only
-  `reset-killswitch` clears it and re-anchors at current equity. Four consecutive
-  net-losing settlements trigger a 900s cooldown.
+  `reset-killswitch` clears it and re-anchors at current equity while preserving active
+  cooldowns. Four consecutive net-losing settlements trigger a 900s global cooldown, and
+  a losing `streak_fade` settlement adds a 45-minute per-asset `streak_fade` cooldown.
+- **Exposure limits:** max `8` concurrent positions globally, max `2` per asset (one
+  `stage_early` + one `stage_lock`), fixed `5` shares per order; admission counts filled
+  positions plus working/in-flight orders.
+- **Schema V2:** `schema_meta.schema_version = "2"` with stage/strategy columns and
+  deterministic IDs. V1 databases are rejected; cut over to a fresh DB.
 
 ## Setup
 
@@ -34,7 +40,7 @@ dev: `pytest`, `pytest-cov`, `ruff`.
 ## Commands
 
 ```bash
-# Initialize the DB schema (idempotent; reads TURBO_EDGE_STARTING_EQUITY_USDC)
+# Initialize the V2 DB schema (idempotent; reads TURBO_EDGE_STARTING_EQUITY_USDC)
 .venv/bin/python -m turbo_edge init-db --db data/turbo_edge.db
 
 # Deterministic offline 24h replay (never touches the network; uses a simulation DB)
@@ -46,10 +52,10 @@ dev: `pytest`, `pytest-cov`, `ruff`.
 # Read-only dashboard (binds localhost:8502 only)
 .venv/bin/python -m turbo_edge dashboard --db data/turbo_edge.db --port 8502
 
-# Audited manual kill-switch reset (re-anchors to current equity, preserves cooldown)
+# Audited manual kill-switch reset (re-anchors to current equity, preserves cooldowns)
 .venv/bin/python -m turbo_edge reset-killswitch --db data/turbo_edge.db --reason "reviewed drawdown"
 
-# Read-only report (same core metrics as dashboard)
+# Read-only report (same core metrics as dashboard, including strategy and pace breakdown)
 .venv/bin/python -m turbo_edge report --db data/turbo_edge.db --since-hours 24 --json
 ```
 
@@ -64,7 +70,7 @@ src/turbo_edge/
   config.py, clock.py, money.py, domain.py      # settings, paper guard, fixed-point math, enums
   db.py, ledger.py, risk.py                     # SQLite WAL repo, micro-USDC buckets, risk rules
   orderbook.py, latency.py, volatility.py       # pure book/queue math, seeded latency, sigma
-  strategy.py                                   # Phase A/B/C signal gates
+  strategy.py                                   # V2 two-stage gates, priority, pace config
   discovery.py, feeds_binance.py, feeds_polymarket.py  # pure parsers + async feed clients
   engine.py                                     # event-driven execution/settlement/recovery
   replay.py                                     # compact 480-line fixture -> timestamped events
@@ -77,21 +83,35 @@ engine drives timers (`order_arrival`, `timeout`, `cancel_arrival`, `strike_fall
 `hard_cutoff`, `close_fallback`, `redeem`) through a heap; caller-applied market events
 win same-timestamp ties over cancel arrivals.
 
-### Strategy summary
+### V2 strategy summary
 
-- **Phase A (`early_impulse`, 60–270s):** `|r_spot| >= 0.10%` (BTC) / `0.14%` (others),
-  spot direction matches favored side, favored ask in `[0.53, 0.64]`; maker limit
-  `ask - 0.01`, 6 shares, 40s timeout, 45% retrace cancel.
-- **Phase B (`mid_momentum`, 300–570s):** signed displacement `>= 0.18%` + aligned 60s
-  micro-trend, favored ask in `[0.65, 0.79]`; spread `>= 0.02` rests maker at
-  `bid + 0.01` (5 shares, 45s timeout); spread `0.01` taker only for non-BTC when
-  `p_model - ask - fee_per_share > 0.025`.
-- **Phase C (`window_lock_agg`, 600–825s):** favored ask in `[0.80, 0.93]`,
-  `|ln(mid/S0)| > 1.25 * sigma_rem`; all-or-nothing taker limit `min(ask + 0.01, 0.93)`,
-  5 shares.
+Five assets × 96 aligned 15-minute windows/day × 2 independent stages = 960 playable
+slots/day, targeting `>= 300` settled paper bets/24h (`13.5/hr`).
+
+- **Stage 1 `stage_early` (elapsed 30–390s), priority 1 `streak_fade`:** last two
+  completed 15m closes in the same direction, all three prior directed z values finite,
+  `|z_3w| <= 3.2`, and no active per-asset `streak_fade` loss cooldown. Trades the
+  reversion side with a 5-share GTC maker bid at
+  `min(best_ask - tick, best_bid + tick)` within `[$0.35, $0.45]`, timeout `60s`.
+- **Stage 1 `stage_early` (elapsed 30–390s), priority 2 `fair_value_maker`:** favored ask
+  in `[$0.52, $0.75]`, spread `>= $0.02`, and
+  `Decimal(str(p_model)) - (best_bid + tick) >= 0.035`. 5-share GTC maker bid at
+  `best_bid + tick`, timeout `45s`. If `streak_fade` cancels/rejects unfilled,
+  `fair_value_maker` may still attempt while no early fill exists.
+- **Stage 2 `stage_lock` (elapsed 420–855s), independent `window_lock`:** favored side
+  must match spot direction (`d * ln(mid / S0) > 0`), `z >= 1.10`, favored ask in
+  `[$0.78, $0.95]`; 5-share FAK taker at `min(best_ask + tick, $0.95)`.
+- **Adaptive pace controller:** active on a fresh DB while first 60 minutes or fewer than
+  14 settlements, otherwise when trailing 3-hour settled pace is below `13.5/hr`. Boost
+  relaxes fair-value edge `0.035 -> 0.020`, streak max bid `$0.45 -> $0.47`, lock `z
+  1.10 -> 0.90`, and lock min ask `$0.78 -> $0.76`.
 
 Fees: maker `0`; taker `shares * fee_rate * p * (1-p)` with BTC `5%` and others `1%`,
-rounded half-up to 5 decimal USD. Fees are expensed at fill.
+rounded half-up to 5 decimal USD. Fees are expensed at fill. Winning payouts wait a
+`60–150s` redemption lag and pending redemption is never spendable.
+
+The default 24h fixture (`tests/fixtures/day_24h.jsonl`) is a realistic mixed-outcome
+V2 scenario set (480 windows, 398 fills/settlements, wins and losses in every strategy).
 
 ## Testing & quality
 

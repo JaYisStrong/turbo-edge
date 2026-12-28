@@ -202,19 +202,25 @@ def _cmd_reset(args: argparse.Namespace, out: TextIO) -> int:
 
 
 def _format_report_text(report: dict[str, Any]) -> str:
-    pnl = report["pnl_by_phase_24h"]
+    pnl = report["pnl_by_strategy_24h"]
+    pace = report["pace"]
     lines = [
         f"turbo-edge report (since {report['since_hours']:g}h, read-only, mode={report['mode']})",
         f"status: {report['heartbeat_status']} | heartbeat age: {report['heartbeat_age_ms']}ms",
         f"equity: {format_usdc(report['total_equity_usdc'])} | available: {format_usdc(report['balance']['available_usdc'])} | reserved: {format_usdc(report['balance']['reserved_usdc'])}",
-        f"settled: {report['settled_24h']} (target 300) | trades/hour: {report['trades_per_hour']:.2f} (target 12.5)",
+        f"settled: {report['settled_24h']} (target 300) | trades/hour: {report['trades_per_hour']:.2f} (target 13.5)",
         f"window conversion: {report['window_conversion_24h'] * 100:.1f}% (target 62.5%)",
+        (
+            f"pace controller: {'BOOST' if pace['boost_active'] else 'NORMAL'} "
+            f"(trailing 3h: {pace['trailing_3h_settled']} settled, "
+            f"{pace['trailing_trades_per_hour']:.2f}/h; target {pace['target_trades_per_hour']:.1f}/h)"
+        ),
         f"cash-lag rejections: {report['cash_lag']['count']} | blocked notional: {format_usdc(report['cash_lag']['blocked_notional_usdc'])}",
-        "pnl by phase (trailing window):",
+        "pnl by strategy (trailing window):",
     ]
-    for phase, values in pnl.items():
+    for strategy, values in pnl.items():
         lines.append(
-            f"  {phase}: trades={values['trades']} wins={values['wins']} "
+            f"  {strategy}: trades={values['trades']} wins={values['wins']} "
             f"pnl_net={format_usdc(int(values['pnl_net_usdc']))}"
         )
     risk_block = report["risk"]

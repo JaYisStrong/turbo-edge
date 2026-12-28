@@ -16,16 +16,17 @@ from turbo_edge.domain import (
     Heartbeat,
     Order,
     OrderStatus,
-    Phase,
     RiskState,
     Role,
     Settlement,
     Side,
+    Stage,
+    Strategy,
     Window,
 )
 from turbo_edge.money import price_to_ticks, ticks_to_price
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 NON_TERMINAL = tuple(s.value for s in OrderStatus if s.value in {"CREATED", "IN_FLIGHT", "OPEN", "CANCEL_PENDING"})
 
 SCHEMA_SQL = """
@@ -71,7 +72,8 @@ CREATE TABLE IF NOT EXISTS orders (
     order_id TEXT PRIMARY KEY,
     window_id TEXT NOT NULL,
     asset TEXT NOT NULL,
-    phase TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    strategy TEXT NOT NULL,
     side TEXT NOT NULL,
     intent_role TEXT NOT NULL,
     role TEXT,
@@ -95,13 +97,12 @@ CREATE TABLE IF NOT EXISTS orders (
     queue_ahead INTEGER,
     signal_snapshot_json TEXT NOT NULL,
     created_ts INTEGER NOT NULL,
-    updated_ts INTEGER NOT NULL,
-    UNIQUE (window_id, phase)
+    updated_ts INTEGER NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS ux_orders_working_asset
-    ON orders(asset) WHERE status IN ('CREATED', 'IN_FLIGHT', 'OPEN', 'CANCEL_PENDING');
-CREATE UNIQUE INDEX IF NOT EXISTS ux_orders_filled_window_asset
-    ON orders(window_id, asset) WHERE status = 'FILLED';
+CREATE UNIQUE INDEX IF NOT EXISTS ux_orders_working_asset_stage
+    ON orders(asset, stage) WHERE status IN ('CREATED', 'IN_FLIGHT', 'OPEN', 'CANCEL_PENDING');
+CREATE UNIQUE INDEX IF NOT EXISTS ux_orders_filled_window_asset_stage
+    ON orders(window_id, asset, stage) WHERE status = 'FILLED';
 CREATE INDEX IF NOT EXISTS ix_orders_window_asset ON orders(window_id, asset);
 CREATE INDEX IF NOT EXISTS ix_orders_status_timeout ON orders(status, timeout_ts);
 CREATE INDEX IF NOT EXISTS ix_orders_status_cancel_arrival ON orders(status, cancel_arrival_ts);
@@ -111,7 +112,8 @@ CREATE TABLE IF NOT EXISTS settlements (
     order_id TEXT PRIMARY KEY,
     window_id TEXT NOT NULL,
     asset TEXT NOT NULL,
-    phase TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    strategy TEXT NOT NULL,
     side TEXT NOT NULL,
     shares INTEGER NOT NULL,
     cost_basis_usdc INTEGER NOT NULL,
@@ -129,7 +131,7 @@ CREATE TABLE IF NOT EXISTS settlements (
     gamma_outcome TEXT,
     gamma_verified INTEGER NOT NULL DEFAULT 0,
     resolution_status TEXT NOT NULL DEFAULT 'provisional',
-    UNIQUE (window_id, asset)
+    UNIQUE (window_id, asset, stage)
 );
 CREATE INDEX IF NOT EXISTS ix_settlements_closed_ts ON settlements(closed_ts);
 CREATE INDEX IF NOT EXISTS ix_settlements_payout_redeemed_unlock
@@ -145,6 +147,7 @@ CREATE TABLE IF NOT EXISTS risk_state (
     loss_streak INTEGER NOT NULL DEFAULT 0,
     cooldown_until INTEGER NOT NULL DEFAULT 0,
     last_settlement_ts INTEGER,
+    streak_cooldowns_json TEXT NOT NULL DEFAULT '{}',
     updated_ts INTEGER NOT NULL
 );
 
@@ -274,6 +277,11 @@ class Database:
         row = self._execute("SELECT * FROM risk_state WHERE id = 1").fetchone()
         if row is None:
             raise LookupError("risk_state is not initialized; run init-db first")
+        raw_cooldowns = row["streak_cooldowns_json"] or "{}"
+        cooldowns = {
+            str(asset): int(until)
+            for asset, until in json.loads(raw_cooldowns).items()
+        }
         return RiskState(
             day_utc=row["day_utc"],
             day_anchor_equity_usdc=int(row["day_anchor_equity_usdc"]),
@@ -283,6 +291,7 @@ class Database:
             loss_streak=int(row["loss_streak"]),
             cooldown_until=int(row["cooldown_until"]),
             last_settlement_ts=row["last_settlement_ts"],
+            streak_cooldowns=cooldowns,
             updated_ts=int(row["updated_ts"]),
         )
 
@@ -291,8 +300,9 @@ class Database:
             """
             INSERT INTO risk_state(
                 id, day_utc, day_anchor_equity_usdc, killswitch_halted, killswitch_reason,
-                killswitch_ts, loss_streak, cooldown_until, last_settlement_ts, updated_ts
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                killswitch_ts, loss_streak, cooldown_until, last_settlement_ts,
+                streak_cooldowns_json, updated_ts
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 day_utc = excluded.day_utc,
                 day_anchor_equity_usdc = excluded.day_anchor_equity_usdc,
@@ -302,6 +312,7 @@ class Database:
                 loss_streak = excluded.loss_streak,
                 cooldown_until = excluded.cooldown_until,
                 last_settlement_ts = excluded.last_settlement_ts,
+                streak_cooldowns_json = excluded.streak_cooldowns_json,
                 updated_ts = excluded.updated_ts
             """,
             (
@@ -313,6 +324,7 @@ class Database:
                 state.loss_streak,
                 state.cooldown_until,
                 state.last_settlement_ts,
+                json.dumps(state.streak_cooldowns, sort_keys=True),
                 state.updated_ts,
             ),
         )
@@ -386,13 +398,13 @@ class Database:
         self._execute(
             """
             INSERT INTO orders(
-                order_id, window_id, asset, phase, side, intent_role, role,
+                order_id, window_id, asset, stage, strategy, side, intent_role, role,
                 limit_price, fill_price, requested_shares, shares,
                 principal_usdc, fee_usdc, order_cost_usdc, signal_ts, arrival_ts,
                 fill_ts, timeout_ts, cancel_signal_ts, cancel_arrival_ts, terminal_ts,
                 status, reject_reason, cancel_reason, queue_ahead, signal_snapshot_json,
                 created_ts, updated_ts
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(order_id) DO UPDATE SET
                 role = excluded.role,
                 fill_price = excluded.fill_price,
@@ -415,7 +427,8 @@ class Database:
                 order.order_id,
                 order.window_id,
                 order.asset,
-                order.phase.value,
+                order.stage.value,
+                order.strategy.value,
                 order.side.value,
                 order.intent_role.value,
                 order.role.value if order.role else None,
@@ -482,11 +495,11 @@ class Database:
         self._execute(
             """
             INSERT INTO settlements(
-                order_id, window_id, asset, phase, side, shares, cost_basis_usdc, fee_usdc,
-                payout_usdc, pnl_net, won, closed_ts, unlock_at, redeemed_ts,
+                order_id, window_id, asset, stage, strategy, side, shares, cost_basis_usdc,
+                fee_usdc, payout_usdc, pnl_net, won, closed_ts, unlock_at, redeemed_ts,
                 settlement_lag_sec, open_strike, close_price, resolution_source,
                 gamma_outcome, gamma_verified, resolution_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(order_id) DO UPDATE SET
                 redeemed_ts = excluded.redeemed_ts,
                 gamma_outcome = excluded.gamma_outcome,
@@ -497,7 +510,8 @@ class Database:
                 settlement.order_id,
                 settlement.window_id,
                 settlement.asset,
-                settlement.phase.value,
+                settlement.stage.value,
+                settlement.strategy.value,
                 settlement.side.value,
                 settlement.shares,
                 settlement.cost_basis_usdc,
@@ -524,11 +538,13 @@ class Database:
         ).fetchone()
         return _settlement_from_row(row) if row else None
 
-    def get_settlement_for_window(self, window_id: str, asset: str) -> Settlement | None:
-        row = self._execute(
-            "SELECT * FROM settlements WHERE window_id = ? AND asset = ?", (window_id, asset)
-        ).fetchone()
-        return _settlement_from_row(row) if row else None
+    def get_settlements_for_window(self, window_id: str, asset: str) -> list[Settlement]:
+        rows = self._execute(
+            "SELECT * FROM settlements WHERE window_id = ? AND asset = ? "
+            "ORDER BY closed_ts ASC, stage ASC, order_id ASC",
+            (window_id, asset),
+        ).fetchall()
+        return [_settlement_from_row(row) for row in rows]
 
     def pending_redemptions(self, now_ms: int) -> list[Settlement]:
         rows = self._execute(
@@ -552,6 +568,33 @@ class Database:
         params.append(limit)
         rows = self._execute(sql, tuple(params)).fetchall()
         return [_settlement_from_row(row) for row in rows]
+
+    def has_filled_order(self, window_id: str, asset: str, stage: Stage) -> bool:
+        row = self._execute(
+            "SELECT 1 FROM orders WHERE window_id = ? AND asset = ? AND stage = ? "
+            "AND status = 'FILLED' LIMIT 1",
+            (window_id, asset, stage.value),
+        ).fetchone()
+        return row is not None
+
+    # -- pace / schema helpers -----------------------------------------------------
+    def get_initialized_ts(self) -> int | None:
+        row = self._execute(
+            "SELECT value FROM schema_meta WHERE key = 'initialized_ts'"
+        ).fetchone()
+        return int(row["value"]) if row is not None else None
+
+    def pace_counts(self, now_ms: int, trailing_ms: int = 10_800_000) -> tuple[int, int]:
+        row = self._execute(
+            "SELECT COUNT(*) AS n FROM settlements WHERE closed_ts <= ?", (now_ms,)
+        ).fetchone()
+        total = int(row["n"]) if row is not None else 0
+        row = self._execute(
+            "SELECT COUNT(*) AS n FROM settlements WHERE closed_ts > ? AND closed_ts <= ?",
+            (now_ms - trailing_ms, now_ms),
+        ).fetchone()
+        trailing = int(row["n"]) if row is not None else 0
+        return total, trailing
 
     # -- events / heartbeat --------------------------------------------------------
     def add_event(self, kind: str, payload: dict[str, Any], ts: int) -> None:
@@ -666,26 +709,32 @@ def init_db(
         raise ValueError("starting_equity_usdc must be positive")
     db = Database(path)
     try:
+        has_meta = db.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
+        ).fetchone()
+        if has_meta is not None:
+            version_row = db.conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+            ).fetchone()
+            if version_row is not None and version_row["value"] != SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"unsupported schema version {version_row['value']!r}; expected {SCHEMA_VERSION}"
+                )
         db.conn.executescript(SCHEMA_SQL)
         db.conn.execute("PRAGMA journal_mode=WAL")
-        version_row = db.conn.execute(
-            "SELECT value FROM schema_meta WHERE key = 'schema_version'"
-        ).fetchone()
-        if version_row is None:
-            with db.transaction():
-                db._execute(
-                    "INSERT INTO schema_meta(key, value) VALUES ('schema_version', ?)",
-                    (SCHEMA_VERSION,),
-                )
-                db._execute(
-                    "INSERT INTO schema_meta(key, value) VALUES ('mode', 'paper')"
-                )
-        elif version_row["value"] != SCHEMA_VERSION:
-            raise RuntimeError(
-                f"unsupported schema version {version_row['value']!r}; expected {SCHEMA_VERSION}"
-            )
-
         ts = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        with db.transaction():
+            db._execute(
+                "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
+                (SCHEMA_VERSION,),
+            )
+            db._execute(
+                "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('mode', 'paper')"
+            )
+            db._execute(
+                "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('initialized_ts', ?)",
+                (str(ts),),
+            )
         ledger_row = db._execute("SELECT COUNT(*) AS n FROM account_ledger").fetchone()
         risk_row = db._execute("SELECT COUNT(*) AS n FROM risk_state").fetchone()
         if int(ledger_row["n"]) == 0 or int(risk_row["n"]) == 0:
@@ -740,7 +789,8 @@ def _order_from_row(row: sqlite3.Row) -> Order:
         order_id=row["order_id"],
         window_id=row["window_id"],
         asset=row["asset"],
-        phase=Phase(row["phase"]),
+        stage=Stage(row["stage"]),
+        strategy=Strategy(row["strategy"]),
         side=Side(row["side"]),
         intent_role=Role(row["intent_role"]),
         limit_price=ticks_to_price(int(row["limit_price"])),
@@ -777,7 +827,8 @@ def _settlement_from_row(row: sqlite3.Row) -> Settlement:
         order_id=row["order_id"],
         window_id=row["window_id"],
         asset=row["asset"],
-        phase=Phase(row["phase"]),
+        stage=Stage(row["stage"]),
+        strategy=Strategy(row["strategy"]),
         side=Side(row["side"]),
         shares=int(row["shares"]),
         cost_basis_usdc=int(row["cost_basis_usdc"]),

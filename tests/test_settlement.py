@@ -4,15 +4,16 @@ from decimal import Decimal
 
 import pytest
 
-from turbo_edge.domain import Order, OrderStatus, Phase, Role, Settlement, Side, Window
+from turbo_edge.domain import Order, OrderStatus, Role, Settlement, Side, Stage, Strategy, Window
 
 
 def _order(side: Side = Side.UP, *, shares: int = 5, principal: int = 3_000_000, fee: int = 16_280) -> Order:
     return Order(
-        order_id="ord:w:early_impulse",
+        order_id="ord:w:window_lock",
         window_id="w",
         asset="BTC",
-        phase=Phase.EARLY_IMPULSE,
+        stage=Stage.STAGE_LOCK,
+        strategy=Strategy.WINDOW_LOCK,
         side=side,
         intent_role=Role.TAKER,
         limit_price=Decimal("0.60"),
@@ -68,6 +69,8 @@ def test_winning_settlement_unlocks_after_lag_and_keeps_payout_pending():
         lag_sec=90,
     )
     assert isinstance(settlement, Settlement)
+    assert settlement.stage is Stage.STAGE_LOCK
+    assert settlement.strategy is Strategy.WINDOW_LOCK
     assert settlement.won is True
     assert settlement.payout_usdc == 5_000_000
     assert settlement.pnl_net_usdc == 5_000_000 - 3_000_000 - 16_280
