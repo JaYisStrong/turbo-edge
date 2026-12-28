@@ -1,0 +1,18 @@
+[theme]
+base = "dark"
+primaryColor = "#00F0FF"
+backgroundColor = "#06090F"
+secondaryBackgroundColor = "#0D131F"
+textColor = "#E6EDF3"
+font = "monospace"
+
+[server]
+headless = true
+address = "127.0.0.1"
+port = 8502
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"

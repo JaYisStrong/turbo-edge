@@ -11,9 +11,13 @@ from turbo_edge.db import Database
 from turbo_edge.domain import Strategy
 from turbo_edge.money import ASSETS
 from turbo_edge.strategy import (
+    HARD_CUTOFF_SECONDS,
     PACE_FRESH_MIN_SETTLEMENTS,
     PACE_FRESH_MS,
     PACE_TARGET_TRADES_PER_HOUR,
+    STAGE_EARLY_MS,
+    STAGE_LOCK_MS,
+    WINDOW_LOCK_MIN_Z,
     compute_pace_boost,
     pace_trades_per_hour,
 )
@@ -217,6 +221,7 @@ def _settlement_dict(settlement: Any) -> dict[str, Any]:
         "redeemed_ts": settlement.redeemed_ts,
         "settlement_lag_sec": settlement.settlement_lag_sec,
         "resolution_source": settlement.resolution_source,
+        "gamma_outcome": settlement.gamma_outcome.value if settlement.gamma_outcome else None,
         "gamma_verified": settlement.gamma_verified,
         "resolution_status": settlement.resolution_status,
     }
@@ -376,3 +381,419 @@ def generate_report(
     metrics = compute_metrics(db_path, now_ms=now, window_ms=int(since_hours * 3_600_000))
     metrics["since_hours"] = float(since_hours)
     return metrics
+
+
+STARTING_EQUITY_USDC = 40_000_000
+KILL_SWITCH_FLOOR_USDC = 30_000_000
+
+
+def _fmt_usdc_micro(value: int) -> str:
+    sign = "-" if value < 0 else ""
+    abs_value = abs(int(value))
+    whole, frac = divmod(abs_value, 1_000_000)
+    return f"{sign}${whole}.{frac:06d}"
+
+
+def window_countdown_ms(now_ms: int, t_end_ms: int) -> int:
+    return max(0, int(t_end_ms) - int(now_ms))
+
+
+def format_countdown_mmss(ms: int) -> str:
+    total = max(0, int(ms) // 1000)
+    minutes, seconds = divmod(total, 60)
+    return f"{minutes:02d}:{seconds:02d}"
+
+
+def stage_for_elapsed(elapsed_ms: int) -> str:
+    if elapsed_ms < 0:
+        return "PRE-WINDOW"
+    if STAGE_EARLY_MS[0] <= elapsed_ms <= STAGE_EARLY_MS[1]:
+        return "STAGE 1: EARLY [30s–390s]"
+    if STAGE_LOCK_MS[0] <= elapsed_ms <= STAGE_LOCK_MS[1]:
+        return "STAGE 2: LOCK [420s–855s]"
+    if elapsed_ms >= HARD_CUTOFF_SECONDS * 1000:
+        return "HARD CUTOFF [870s+]"
+    if elapsed_ms < STAGE_EARLY_MS[0]:
+        return "WARMUP [0s–30s]"
+    return "MID-GAP [390s–420s]"
+
+
+def active_window_map(windows: list[Any], now_ms: int) -> dict[str, Any]:
+    by_asset: dict[str, Any] = {}
+    for window in windows:
+        if window.t_start_ms <= now_ms < window.t_end_ms:
+            current = by_asset.get(window.asset)
+            if current is None or window.t_start > current.t_start:
+                by_asset[window.asset] = window
+    if by_asset:
+        return by_asset
+    # fallback: latest window per asset
+    for window in windows:
+        current = by_asset.get(window.asset)
+        if current is None or window.t_start > current.t_start:
+            by_asset[window.asset] = window
+    return by_asset
+
+
+def _latest_snapshot_for_asset_window(orders: list[Any], asset: str, window_id: str | None) -> dict[str, Any]:
+    for order in orders:
+        if order.asset != asset:
+            continue
+        if window_id is not None and order.window_id != window_id:
+            continue
+        snap = getattr(order, "signal_snapshot", None)
+        if isinstance(snap, dict) and snap:
+            return snap
+    for order in orders:
+        if order.asset == asset and isinstance(getattr(order, "signal_snapshot", None), dict):
+            return order.signal_snapshot
+    return {}
+
+
+def _streak_for_asset(recent_windows: list[Any], asset: str) -> tuple[int, str]:
+    outcomes: list[str] = []
+    for window in recent_windows:
+        if window.asset != asset or window.outcome is None:
+            continue
+        outcomes.append(window.outcome.value)
+    if not outcomes:
+        return 0, "FLAT"
+    direction = outcomes[0]
+    count = 0
+    for outcome in outcomes:
+        if outcome == direction:
+            count += 1
+        else:
+            break
+    return count, direction
+
+
+def _slot_status(asset: str, stage: str, working_orders: list[dict[str, Any]], open_positions: list[dict[str, Any]]) -> str:
+    for order in open_positions:
+        if order.get("asset") == asset and order.get("stage") == stage:
+            return "OPEN"
+    for order in working_orders:
+        if order.get("asset") == asset and order.get("stage") == stage:
+            status = order.get("status")
+            if status in {"CREATED", "IN_FLIGHT", "OPEN", "CANCEL_PENDING"}:
+                return "WORKING"
+    return "FLAT"
+
+
+def _safe_decimal_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    try:
+        from decimal import Decimal
+        return str(Decimal(str(value)))
+    except Exception:
+        return str(value)
+
+
+def _pct_delta(spot: Any, strike: Any) -> float | None:
+    try:
+        from decimal import Decimal
+        s = Decimal(str(spot))
+        k = Decimal(str(strike))
+        if k == 0:
+            return None
+        return float(((s / k) - Decimal("1")) * Decimal("100"))
+    except Exception:
+        return None
+
+
+def _z_score_from_snapshot(snapshot: dict[str, Any]) -> float | None:
+    for key in ("z",):
+        value = snapshot.get(key)
+        if value is None:
+            continue
+        try:
+            return float(value)
+        except Exception:
+            return None
+    return None
+
+
+def _spread_from_snapshot(snapshot: dict[str, Any]) -> str:
+    bid = snapshot.get("best_bid")
+    ask = snapshot.get("favored_ask")
+    if bid is None or ask is None:
+        return "—"
+    try:
+        from decimal import Decimal
+        return str(Decimal(str(ask)) - Decimal(str(bid)))
+    except Exception:
+        return "—"
+
+
+def build_asset_radar(
+    *,
+    windows: list[Any],
+    orders: list[Any],
+    working_orders: list[dict[str, Any]],
+    open_positions: list[dict[str, Any]],
+    now_ms: int,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    active = active_window_map(windows, now_ms)
+    # Use recent resolved windows for streaks (most recent first)
+    recent = sorted(
+        [w for w in windows if w.outcome is not None],
+        key=lambda w: (w.t_end, w.asset),
+        reverse=True,
+    )
+    reference = None
+    for asset in ASSETS:
+        if asset in active:
+            reference = active[asset]
+            break
+    if reference is None and windows:
+        reference = sorted(windows, key=lambda w: w.t_end, reverse=True)[0]
+
+    if reference is None:
+        window_meta = {
+            "window_id": None,
+            "countdown_ms": 0,
+            "countdown": "00:00",
+            "stage": "NO WINDOW",
+            "t_start": None,
+            "t_end": None,
+        }
+    else:
+        countdown = window_countdown_ms(now_ms, reference.t_end_ms)
+        elapsed = now_ms - reference.t_start_ms
+        window_meta = {
+            "window_id": reference.window_id,
+            "countdown_ms": countdown,
+            "countdown": format_countdown_mmss(countdown),
+            "stage": stage_for_elapsed(elapsed),
+            "t_start": reference.t_start,
+            "t_end": reference.t_end,
+        }
+
+    rows: list[dict[str, Any]] = []
+    for asset in ASSETS:
+        window = active.get(asset)
+        snap = _latest_snapshot_for_asset_window(orders, asset, window.window_id if window else None)
+        spot = snap.get("mid") or snap.get("s0")
+        strike = window.open_strike if window else None
+        delta = _pct_delta(spot, strike) if spot is not None and strike is not None else None
+        z = _z_score_from_snapshot(snap)
+        streak_count, streak_dir = _streak_for_asset(recent, asset)
+        rows.append({
+            "asset": asset,
+            "window_id": window.window_id if window else None,
+            "spot": _safe_decimal_text(spot),
+            "strike": _safe_decimal_text(strike),
+            "delta_pct": delta,
+            "z": z,
+            "z_threshold": WINDOW_LOCK_MIN_Z,
+            "streak_count": streak_count,
+            "streak_dir": streak_dir,
+            "up_bid": _safe_decimal_text(snap.get("best_bid")) if snap.get("side") == "Up" else None,
+            "up_ask": _safe_decimal_text(snap.get("favored_ask")) if snap.get("side") == "Up" else None,
+            "down_bid": _safe_decimal_text(snap.get("best_bid")) if snap.get("side") == "Down" else None,
+            "down_ask": _safe_decimal_text(snap.get("favored_ask")) if snap.get("side") == "Down" else None,
+            "spread": _spread_from_snapshot(snap),
+            "slot_early": _slot_status(asset, "stage_early", working_orders, open_positions),
+            "slot_lock": _slot_status(asset, "stage_lock", working_orders, open_positions),
+            "snapshot_ts": snap.get("elapsed_sec"),
+        })
+    return window_meta, rows
+
+
+def pending_redemption_rows(settlements: list[Any], now_ms: int) -> list[dict[str, Any]]:
+    rows = []
+    for s in settlements:
+        if s.payout_usdc <= 0 or s.redeemed_ts is not None or s.unlock_at is None:
+            continue
+        remaining_ms = max(0, int(s.unlock_at) - now_ms)
+        rows.append({
+            "order_id": s.order_id,
+            "asset": s.asset,
+            "window_id": s.window_id,
+            "strategy": s.strategy.value,
+            "side": s.side.value,
+            "shares": s.shares,
+            "payout_usdc": s.payout_usdc,
+            "payout": _fmt_usdc_micro(s.payout_usdc),
+            "unlock_at": s.unlock_at,
+            "remaining_ms": remaining_ms,
+            "remaining_sec": int(remaining_ms // 1000),
+            "resolution_status": s.resolution_status,
+        })
+    rows.sort(key=lambda r: (r["unlock_at"], r["order_id"]))
+    return rows
+
+
+def strategy_performance_rows(settlements: list[Any]) -> list[dict[str, Any]]:
+    buckets: dict[str, dict[str, Any]] = {}
+    for name in STRATEGIES:
+        buckets[name] = {"strategy": name, "trades": 0, "wins": 0, "losses": 0, "gross_pnl_usdc": 0, "fees_usdc": 0, "net_pnl_usdc": 0}
+    for s in settlements:
+        b = buckets.setdefault(s.strategy.value, {"strategy": s.strategy.value, "trades": 0, "wins": 0, "losses": 0, "gross_pnl_usdc": 0, "fees_usdc": 0, "net_pnl_usdc": 0})
+        b["trades"] += 1
+        b["wins"] += 1 if s.won else 0
+        b["losses"] += 0 if s.won else 1
+        b["gross_pnl_usdc"] += int(s.payout_usdc) - int(s.cost_basis_usdc)
+        b["fees_usdc"] += int(s.fee_usdc)
+        b["net_pnl_usdc"] += int(s.pnl_net_usdc)
+    rows = []
+    for name in STRATEGIES:
+        b = buckets[name]
+        trades = b["trades"]
+        rows.append({
+            **b,
+            "win_rate": (b["wins"] / trades) if trades else 0.0,
+            "gross_pnl": _fmt_usdc_micro(b["gross_pnl_usdc"]),
+            "fees": _fmt_usdc_micro(b["fees_usdc"]),
+            "net_pnl": _fmt_usdc_micro(b["net_pnl_usdc"]),
+        })
+    return rows
+
+
+def asset_performance_rows(settlements: list[Any]) -> list[dict[str, Any]]:
+    buckets = {asset: {"asset": asset, "trades": 0, "wins": 0, "losses": 0, "gross_pnl_usdc": 0, "fees_usdc": 0, "net_pnl_usdc": 0} for asset in ASSETS}
+    for s in settlements:
+        b = buckets.setdefault(s.asset, {"asset": s.asset, "trades": 0, "wins": 0, "losses": 0, "gross_pnl_usdc": 0, "fees_usdc": 0, "net_pnl_usdc": 0})
+        b["trades"] += 1
+        b["wins"] += 1 if s.won else 0
+        b["losses"] += 0 if s.won else 1
+        b["gross_pnl_usdc"] += int(s.payout_usdc) - int(s.cost_basis_usdc)
+        b["fees_usdc"] += int(s.fee_usdc)
+        b["net_pnl_usdc"] += int(s.pnl_net_usdc)
+    rows = []
+    for asset in ASSETS:
+        b = buckets[asset]
+        trades = b["trades"]
+        rows.append({
+            **b,
+            "win_rate": (b["wins"] / trades) if trades else 0.0,
+            "gross_pnl": _fmt_usdc_micro(b["gross_pnl_usdc"]),
+            "fees": _fmt_usdc_micro(b["fees_usdc"]),
+            "net_pnl": _fmt_usdc_micro(b["net_pnl_usdc"]),
+        })
+    return rows
+
+
+def _percentile(values: list[int], pct: float) -> int | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    k = (len(ordered) - 1) * pct
+    f = int(k)
+    c = min(f + 1, len(ordered) - 1)
+    if f == c:
+        return ordered[f]
+    return int(round(ordered[f] + (ordered[c] - ordered[f]) * (k - f)))
+
+
+def latency_summary(orders: list[Any]) -> dict[str, Any]:
+    submit: list[int] = []
+    cancel: list[int] = []
+    for o in orders:
+        if o.arrival_ts is not None and o.signal_ts is not None and o.arrival_ts >= o.signal_ts:
+            submit.append(int(o.arrival_ts - o.signal_ts))
+        if o.cancel_arrival_ts is not None and o.cancel_signal_ts is not None and o.cancel_arrival_ts >= o.cancel_signal_ts:
+            cancel.append(int(o.cancel_arrival_ts - o.cancel_signal_ts))
+    return {
+        "submit_count": len(submit),
+        "cancel_count": len(cancel),
+        "submit_p50_ms": _percentile(submit, 0.50),
+        "submit_p95_ms": _percentile(submit, 0.95),
+        "cancel_p50_ms": _percentile(cancel, 0.50),
+        "cancel_p95_ms": _percentile(cancel, 0.95),
+        "submit_target_p95_ms": 260,
+        "cancel_target_p95_ms": 220,
+    }
+
+
+def resolution_audit_rows(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = []
+    for event in events:
+        if event.get("kind") != "resolution_reconciled":
+            continue
+        payload = event.get("payload") or {}
+        rows.append({
+            "ts": event.get("ts"),
+            "asset": payload.get("asset"),
+            "window_id": payload.get("window_id"),
+            "local_outcome": payload.get("local_outcome"),
+            "gamma_outcome": payload.get("gamma_outcome"),
+            "abs_log_move": payload.get("abs_log_move"),
+            "threshold": payload.get("threshold"),
+            "severity": payload.get("severity"),
+        })
+    return rows
+
+
+def build_command_center_context(
+    db_path: str | Path | Database,
+    *,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    owns_db = not isinstance(db_path, Database)
+    db = Database(db_path, readonly=True) if owns_db else db_path
+    try:
+        metrics = compute_metrics(db, now_ms=now)
+        windows = db.list_windows(limit=500)
+        all_orders = db.list_orders(limit=500)
+        all_settlements = db.list_settlements(limit=1000)
+        events = db.list_events(limit=200)
+        reconcile_errors = db.reconcile()
+        window_meta, radar_rows = build_asset_radar(
+            windows=windows,
+            orders=all_orders,
+            working_orders=metrics["working_orders"],
+            open_positions=metrics["open_positions"],
+            now_ms=now,
+        )
+        redemption_rows = pending_redemption_rows(all_settlements, now)
+        strat_rows = strategy_performance_rows(all_settlements)
+        asset_rows = asset_performance_rows(all_settlements)
+        latency = latency_summary(all_orders)
+        audit_rows = resolution_audit_rows(events)
+        balance = metrics["balance"]
+        total = int(balance["total_equity_usdc"])
+        pnl = total - STARTING_EQUITY_USDC
+        pnl_pct = (pnl / STARTING_EQUITY_USDC * 100.0) if STARTING_EQUITY_USDC else 0.0
+        kill_buffer = total - KILL_SWITCH_FLOOR_USDC
+        feed_detail = metrics.get("feed_detail") or {}
+        binance_fresh = bool(feed_detail) and all(bool(v.get("spot_fresh")) for v in feed_detail.values() if isinstance(v, dict))
+        pm_fresh = bool(feed_detail) and all(bool(v.get("pm_fresh")) for v in feed_detail.values() if isinstance(v, dict))
+        gamma_errors_recent = [e for e in events if e.get("kind") == "gamma_resolution_error"]
+        gamma_fresh = len(gamma_errors_recent) == 0
+        # also consider heartbeat freshness
+        if metrics.get("heartbeat") is None:
+            binance_fresh = False
+            pm_fresh = False
+            gamma_fresh = False
+        context = {
+            "metrics": metrics,
+            "now_ms": now,
+            "window_meta": window_meta,
+            "radar_rows": radar_rows,
+            "redemption_rows": redemption_rows,
+            "strategy_rows": strat_rows,
+            "asset_rows": asset_rows,
+            "latency": latency,
+            "audit_rows": audit_rows,
+            "reconcile_errors": reconcile_errors,
+            "events": events,
+            "balance": balance,
+            "total_equity_usdc": total,
+            "pnl_usdc": pnl,
+            "pnl_pct": pnl_pct,
+            "kill_buffer_usdc": kill_buffer,
+            "feed_health": {
+                "binance_ws": binance_fresh,
+                "polymarket_clob": pm_fresh,
+                "gamma_api": gamma_fresh,
+            },
+        }
+        return context
+    finally:
+        if owns_db:
+            db.close()
